@@ -48,24 +48,24 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
-import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.automirrored.rounded.ArrowForwardIos
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Add
 import com.lastwave.app.R
-import androidx.compose.material.icons.filled.Bedtime
-import androidx.compose.material.icons.outlined.Cast
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.Group
-import androidx.compose.material.icons.filled.Headphones
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Leaderboard
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Leaderboard
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -102,11 +102,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.boundsInParent
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -225,6 +227,7 @@ object FloatingNavDefaults {
         val basePadding = when {
             hideNav -> 16.dp
             LocalMd3NavBar.current -> ContentBottomPadding
+            !LocalLiquidGlass.current -> 94.dp
             else -> 80.dp
         }
         return basePadding +
@@ -257,6 +260,8 @@ fun MainShell(
     onOpenPodcastShow: (String) -> Unit = {},
     onOpenYouTubeLogin: () -> Unit = {},
     onReturnToHome: () -> Boolean = { false },
+    /** True once Home is the only screen showing; false while a page covers it or slides over it. */
+    isCurrent: () -> Boolean = { true },
     mainShellViewModel: MainShellViewModel = hiltViewModel(),
 ) {
     val tabs = MainTab.entries
@@ -351,7 +356,7 @@ fun MainShell(
                         promptDismissedThisSession = true
                         onOpenYouTubeLogin()
                     },
-                    shape = RoundedCornerShape(20.dp),
+                    shapes = ButtonDefaults.shapes(),
                 ) {
                     Text("Take me to YT Music login")
                 }
@@ -406,7 +411,9 @@ fun MainShell(
                 .then(if (chromeCollapse != null) Modifier.nestedScroll(chromeCollapse.connection) else Modifier)
                 .then(
                 if (navigationLiquidState != null) {
-                    Modifier.liquefiable(navigationLiquidState).background(backgroundColor)
+                    // The liquid source re-renders the whole pager offscreen each frame for the
+                    // bar to refract; skip it while the bar is hidden.
+                    (if (isCurrent()) Modifier.liquefiable(navigationLiquidState) else Modifier).background(backgroundColor)
                 } else {
                     Modifier.liquidGlassSource(if (navGlass) navigationBackdrop else null)
                 },
@@ -418,7 +425,7 @@ fun MainShell(
             val pageShown by remember(page) {
                 derivedStateOf { page == pagerState.currentPage || pagerState.isScrollInProgress }
             }
-            AmbientAnimationsGate(visible = { pageShown }) {
+            AmbientAnimationsGate(visible = { pageShown && isCurrent() }) {
                 PredictiveBackScreen(
                     enabled = isCurrent && tabs[page] != MainTab.FEED,
                     onBack = { scope.launch { pagerState.animateScrollToPage(feedIndex) } },
@@ -529,10 +536,20 @@ fun MainShell(
             selectLiquidTab(index, refreshIfSelected = false)
         }
 
+        val currentIsCurrent by androidx.compose.runtime.rememberUpdatedState(isCurrent)
         androidx.compose.runtime.DisposableEffect(navigationBackdrop, navigationLiquidState, tabs, hideNavTabs) {
             if (!hideNavTabs) {
                 bottomNavSlot.value = { material3NavigationEnabled ->
-                    Box(Modifier.fillMaxSize()) {
+                    // Placed only once Home has settled: during the back slide the bar and its
+                    // liquid source doubled the GPU work of every frame.
+                    Box(
+                        Modifier.fillMaxSize().layout { measurable, constraints ->
+                            val placeable = measurable.measure(constraints)
+                            layout(placeable.width, placeable.height) {
+                                if (currentIsCurrent()) placeable.place(0, 0)
+                            }
+                        },
+                    ) {
                         val collapse = LocalChromeCollapse.current
                         val collapseProgress = collapse?.progress ?: { 0f }
                         val barModifier = Modifier.align(Alignment.BottomCenter).collapsingNavBar(collapseProgress)
@@ -605,7 +622,7 @@ fun MainShell(
                         fontWeight = FontWeight.Bold,
                     )
                     IconButton(onClick = { showAccountMenu = false }) {
-                        Icon(Icons.Filled.Close, contentDescription = "Close")
+                        Icon(Icons.Rounded.Close, contentDescription = "Close")
                     }
                 }
 
@@ -631,7 +648,7 @@ fun MainShell(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                Icons.Filled.Settings,
+                                Icons.Rounded.Settings,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp),
@@ -667,7 +684,7 @@ fun MainShell(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                Icons.Filled.Group,
+                                Icons.Rounded.Group,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
                                 modifier = Modifier.size(20.dp),
@@ -703,7 +720,7 @@ fun MainShell(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                Icons.Filled.Leaderboard,
+                                Icons.Rounded.Leaderboard,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onTertiaryContainer,
                                 modifier = Modifier.size(20.dp),
@@ -754,7 +771,7 @@ fun MainShell(
                                 )
                             } else {
                                 Icon(
-                                    Icons.Outlined.Cast,
+                                    Icons.Rounded.Cast,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onSecondaryContainer,
                                     modifier = Modifier.size(20.dp),
@@ -791,7 +808,7 @@ fun MainShell(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                Icons.Filled.Bedtime,
+                                Icons.Rounded.Bedtime,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.size(20.dp),
@@ -835,7 +852,7 @@ fun MainShell(
                                 showCustomTimerDialog = true
                             },
                         ) {
-                            Icon(Icons.Filled.Add, contentDescription = "Custom timer")
+                            Icon(Icons.Rounded.Add, contentDescription = "Custom timer")
                         }
                     }
                     Spacer(Modifier.height(16.dp))
@@ -911,6 +928,29 @@ private fun FloatingNavBar(
     val fabInteraction = remember { MutableInteractionSource() }
     
     if (!md3NavBar) {
+        if (!liquidGlass) {
+            NavigationBar(
+                modifier = modifier.fillMaxWidth(),
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            ) {
+                tabs.forEachIndexed { index, tab ->
+                    val selected = selectedIndex == index
+                    NavigationBarItem(
+                        selected = selected,
+                        onClick = remember(index) { { onSelect(index) } },
+                        icon = { Icon(tab.icon(selected), contentDescription = null) },
+                        label = {
+                            Text(
+                                text = androidx.compose.ui.res.stringResource(tab.labelRes),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                    )
+                }
+            }
+            return
+        }
         val navContainerColor = liquidGlassContainerColor(
             MaterialTheme.colorScheme.surfaceContainer,
             enabled = liquidGlass,
@@ -963,22 +1003,22 @@ private fun FloatingNavBar(
                             targetValue = if (selected) MaterialTheme.colorScheme.secondaryContainer.copy(
                                 alpha = if (liquidGlass) 0.35f else 1f,
                             ) else Color.Transparent,
-                            animationSpec = ExpressiveMotion.effectsDefault(),
+                            animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
                             label = "md3IndicatorColor_$index",
                         )
                         val indicatorWidth by animateDpAsState(
                             targetValue = if (selected) 64.dp else 32.dp,
-                            animationSpec = navSpring(),
+                            animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
                             label = "md3IndicatorWidth_$index",
                         )
                         val iconTint by animateColorAsState(
                             targetValue = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                            animationSpec = ExpressiveMotion.effectsDefault(),
+                            animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
                             label = "md3IconTint_$index",
                         )
                         val labelColor by animateColorAsState(
                             targetValue = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                            animationSpec = ExpressiveMotion.effectsDefault(),
+                            animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
                             label = "md3LabelColor_$index",
                         )
 
@@ -1214,8 +1254,8 @@ private fun FloatingNavItem(
     }
 }
 
-private fun MainTab.icon(): ImageVector = when (this) {
-    MainTab.FEED -> Icons.Filled.Home
-    MainTab.STATS -> Icons.Filled.Leaderboard
-    MainTab.PLAYLISTS -> Icons.AutoMirrored.Filled.QueueMusic
+private fun MainTab.icon(selected: Boolean = true): ImageVector = when (this) {
+    MainTab.FEED -> if (selected) Icons.Rounded.Home else Icons.Rounded.Home
+    MainTab.STATS -> if (selected) Icons.Rounded.Leaderboard else Icons.Rounded.Leaderboard
+    MainTab.PLAYLISTS -> if (selected) Icons.AutoMirrored.Rounded.QueueMusic else Icons.AutoMirrored.Rounded.QueueMusic
 }

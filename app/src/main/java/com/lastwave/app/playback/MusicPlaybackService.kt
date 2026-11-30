@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -143,6 +142,7 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     @Inject lateinit var trackLikeController: TrackLikeController
     @Inject lateinit var playlistRepository: PlaylistRepository
     @Inject lateinit var jamPlaybackSync: com.lastwave.app.playback.jam.JamPlaybackSync
+    @Inject lateinit var discordPresenceManager: com.lastwave.app.presence.DiscordPresenceManager
 
     // SupervisorJob stops sibling failure propagation; the handler below
     // additionally stops an unexpected exception in any fire-and-forget
@@ -216,7 +216,6 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
     internal var lastWaveObservedAtMs = 0L
     internal var castVolumeProvider: VolumeProviderCompat? = null
     internal var playbackWakeLock: PowerManager.WakeLock? = null
-    internal var playbackWifiLock: WifiManager.WifiLock? = null
     internal var wakeLockReleaseJob: Job? = null
 
     override fun onCreate() {
@@ -226,12 +225,6 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         playbackWakeLock = powerManager?.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "LastWave:PlaybackWakeLock",
-        )?.apply { setReferenceCounted(false) }
-
-        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        playbackWifiLock = wifiManager?.createWifiLock(
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF,
-            "LastWave:PlaybackWifiLock",
         )?.apply { setReferenceCounted(false) }
 
         createNotificationChannel()
@@ -569,6 +562,10 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         }
     }
 
+    // No Wi-Fi lock here: ExoPlayer's WAKE_MODE_NETWORK already holds one while
+    // it plays or buffers, and a second HIGH_PERF lock only kept the radio hot.
+    // The CPU wake lock stays because DirectTrackStream/USB output render on
+    // their own AudioTrack threads outside ExoPlayer's wake mode.
     internal fun updateWakeLocks(state: MusicPlayerState) {
         val shouldHold = state.isPlaying || state.isBuffering
         if (shouldHold) {
@@ -578,17 +575,13 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
                 if (playbackWakeLock?.isHeld == false) {
                     playbackWakeLock?.acquire()
                 }
-                if (playbackWifiLock?.isHeld == false) {
-                    playbackWifiLock?.acquire()
-                }
             }
         } else {
-            if (wakeLockReleaseJob == null && (playbackWakeLock?.isHeld == true || playbackWifiLock?.isHeld == true)) {
+            if (wakeLockReleaseJob == null && playbackWakeLock?.isHeld == true) {
                 wakeLockReleaseJob = scope.launch {
                     delay(WAKELOCK_RELEASE_GRACE_MS)
                     runCatching {
                         if (playbackWakeLock?.isHeld == true) playbackWakeLock?.release()
-                        if (playbackWifiLock?.isHeld == true) playbackWifiLock?.release()
                     }
                     wakeLockReleaseJob = null
                 }
@@ -689,13 +682,19 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         // foreground service whenever a track is loaded (even paused), and a
         // foreground service survives task removal. So the swipe behavior is
         // handled explicitly here.
+        val playerState = musicPlayer.state.value
+        val activelyPlaying = playerState.isPlaying || playerState.isBuffering
         val shouldStop = musicPlayer.stopPlaybackOnTaskRemoved ||
-            musicPlayer.state.value.current == null
+            playerState.current == null ||
+            !activelyPlaying
         if (shouldStop) {
             // clearSession = false keeps the last queue/track restorable on the
             // next launch while still stopping audio, notification, cast and
             // wake/wifi locks immediately.
             musicPlayer.stopAndClear(clearSession = false)
+            if (::discordPresenceManager.isInitialized) {
+                discordPresenceManager.clearOnRemoval()
+            }
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -704,14 +703,18 @@ class MusicPlaybackService : MediaBrowserServiceCompat() {
         // Safety net: if the service is torn down while the singleton player is
         // still producing audio (an OEM stop, a system-initiated service stop
         // or a missed task-removal path), never leave orphaned playback behind.
+        if (::discordPresenceManager.isInitialized) {
+            discordPresenceManager.clearOnRemoval()
+        }
         val playerState = musicPlayer.state.value
         if (playerState.isPlaying || playerState.isBuffering) {
             musicPlayer.stopAndClear(clearSession = false)
+        } else {
+            musicPlayer.releaseExclusiveUsbOnServiceDestroy()
         }
         wakeLockReleaseJob?.cancel()
         wakeLockReleaseJob = null
         runCatching { if (playbackWakeLock?.isHeld == true) playbackWakeLock?.release() }
-        runCatching { if (playbackWifiLock?.isHeld == true) playbackWifiLock?.release() }
         // The service is the last thing standing in a playback-only session, so
         // this is the last chance to get buffered log records onto disk.
         com.lastwave.app.diagnostics.AppLog.flush()
