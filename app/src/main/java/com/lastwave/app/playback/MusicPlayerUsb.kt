@@ -1,9 +1,28 @@
+/*
+ * Copyright (C) 2026 LastWave Authors (https://github.com/Clash-Projects/LastWave-Native)
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * This file is part of LastWave.
+ *
+ * LastWave is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, version 3 of the License.
+ *
+ * LastWave is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LastWave. If not, see <https://www.gnu.org/licenses/>.
+ */
+
 package com.lastwave.app.playback
 
 import android.content.Context
 import android.content.Intent
 import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -190,13 +209,42 @@ internal fun MusicPlayer.applyDacRoutingFor(resolved: ResolvedStream) {
 internal fun MusicPlayer.exclusiveUsbWanted(streamCodec: String? = null): Boolean {
         if (isCasting) return false
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return false
-        if (!bitPerfectEnabled || !usbExclusivePrefEnabled) return false
-        // E-AC-3 JOC / 360 RA is multichannel. Exclusive USB is stereo PCM
-        // only — keep Android's decoder+mixer so Atmos actually plays.
-        if (isSpatialAudioCodec(streamCodec) || isSpatialAudioCodec(_state.value.audioCodec)) return false
+        if (!bitPerfectEnabled || !usbExclusivePrefEnabled || usbReleasedWhilePaused) return false
         val dac = usbDacMonitor.state.value.dac
         return dac?.hasUsbPeripheral == true && dac.usbPermissionGranted
     }
+
+private const val USB_PAUSE_RELEASE_DELAY_MS = 5_000L
+
+/**
+ * A paused player kept the DAC claimed over usbdevfs, so every other app got
+ * silence until the DAC was replugged (#884). Hand it back to Android after a
+ * short pause (at once on audio-focus loss); playing again re-claims it through
+ * the normal route switch, so a quick pause/resume never pays the reopen cost.
+ */
+internal fun MusicPlayer.syncUsbHoldWithPlayback(p: Player, focusLost: Boolean = false) {
+    fun idle() = !p.playWhenReady || p.playbackState == Player.STATE_ENDED
+    if (!idle()) {
+        usbPauseReleaseJob?.cancel()
+        usbPauseReleaseJob = null
+        if (usbReleasedWhilePaused) {
+            usbReleasedWhilePaused = false
+            applyDacRoutingFor(currentSourceRateHz())
+            updateSignalPath()
+        }
+        return
+    }
+    if (usbReleasedWhilePaused || !exclusiveUsbOutput.isActive()) return
+    if (!focusLost && usbPauseReleaseJob?.isActive == true) return
+    usbPauseReleaseJob?.cancel()
+    usbPauseReleaseJob = applicationScope.launch(Dispatchers.Main.immediate) {
+        if (!focusLost) delay(USB_PAUSE_RELEASE_DELAY_MS)
+        if (usbReleasedWhilePaused || !idle()) return@launch
+        usbReleasedWhilePaused = true
+        applyDacRoutingFor(currentSourceRateHz())
+        updateSignalPath()
+    }
+}
 
     /** Consecutive 1 Hz ticks with an implausible clock on an unconfirmed DAC. */
     internal var exclusiveBadDriftTicks = 0
@@ -251,42 +299,14 @@ internal fun MusicPlayer.recomputeUsbExclusivePref() {
         usbExclusivePrefEnabled = bitPerfectEnabled && usbExclusiveRawPref
     }
 
-    /** True only for genuine Atmos decode: an E-AC-3 JOC decoder. A plain
-     *  `audio/eac3`/`ac3` decoder (common, video-passthrough silicon) cannot
-     *  render an Atmos music stream â€” treating it as capable used to request
-     *  spatial manifests that ExoPlayer then choked on (3003 â†’ retry loop â†’
-     *  "Playback interrupted") instead of dropping to stereo. */
     private val isAtmosDecoderAvailable: Boolean by lazy {
-        val platform = runCatching {
-            val codecList = MediaCodecList(MediaCodecList.ALL_CODECS)
-            codecList.codecInfos.any { info ->
-                !info.isEncoder && info.supportedTypes.any { type ->
-                    type.equals("audio/eac3-joc", ignoreCase = true) ||
-                        type.equals("audio/eac3", ignoreCase = true) ||
-                        type.equals("audio/ac3", ignoreCase = true)
-                }
-            }
-        }.getOrDefault(false)
-        // Bundled FFmpeg decodes the E-AC-3 core of JOC streams on any device.
-        val ffmpeg = FfmpegCompat.isUsable && runCatching {
-            androidx.media3.decoder.ffmpeg.FfmpegLibrary.isAvailable() &&
-                androidx.media3.decoder.ffmpeg.FfmpegLibrary.supportsFormat(MimeTypes.AUDIO_E_AC3)
-        }.getOrDefault(false)
+        val platform = FfmpegCompat.hasPlatformAtmosDecoder()
+        val ffmpeg = FfmpegCompat.supportsMime(MimeTypes.AUDIO_E_AC3)
         android.util.Log.i("MusicPlayer", "[ATMOS] decoder availability platform=$platform ffmpeg=$ffmpeg")
         platform || ffmpeg
     }
 
-fun MusicPlayer.isSpatialAudioSupportedOnDevice(): Boolean {
-        if (isAtmosDecoderAvailable) return true
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
-            val am = audioManager ?: return false
-            val spatializer = am.spatializer
-            if (spatializer.isAvailable || spatializer.isEnabled) {
-                return true
-            }
-        }
-        return false
-    }
+fun MusicPlayer.isSpatialAudioSupportedOnDevice(): Boolean = isAtmosDecoderAvailable
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.S_V2)
 internal object SpatializerHelper {
@@ -339,14 +359,18 @@ internal fun MusicPlayer.applyDacRoutingFor(sourceRateHz: Int?, streamCodec: Str
         val isSpatial = isSpatialAudioCodec(streamCodec) || isSpatialAudioCodec(_state.value.audioCodec)
         val effectiveRateHz = if (isSpatial) 48000 else sourceRateHz
         val dac = usbDacMonitor.state.value.dac
-        val exclusiveWanted = !isSpatial && exclusiveUsbWanted(streamCodec)
+        val exclusiveWanted = exclusiveUsbWanted(streamCodec)
         val wasExclusive = exclusiveUsbOutput.isActive()
-        exclusiveUsbOutput.setWanted(exclusiveWanted)
+        exclusiveUsbOutput.setWanted(
+            exclusiveWanted,
+            onClosed = if (wasExclusive && !exclusiveWanted) {
+                { usbDacMonitor.refresh() }
+            } else {
+                null
+            },
+        )
         val internalWanted = !isSpatial && internalDirectWanted()
         internalDirectOutput.setWanted(internalWanted)
-        if (wasExclusive && !exclusiveWanted) {
-            usbDacMonitor.refresh()
-        }
         // Both decks share the endpoint; only the playing one may hold it.
         val liveSink = activePlayer?.let { playerToSink[it] }
         audioSinks.forEach { sink ->
@@ -368,27 +392,45 @@ internal fun MusicPlayer.applyDacRoutingFor(sourceRateHz: Int?, streamCodec: Str
         // native rate (or no DAC / not exclusive): today's behavior.
         // The signal path stays honest automatically â€” the resampler check
         // fails, so a converted track can never report gold.
-        val usbRates = exclusiveUsbOutput.supportedHardwareRatesHz()
+        val usbRates = if (exclusiveWanted && dac != null) {
+            exclusiveUsbOutput.supportedHardwareRatesHz()
+        } else {
+            emptyList()
+        }
+        val platformRates = dac?.sampleRatesHz.orEmpty()
+        exclusiveUsbOutput.setPlatformSupportedRatesHz(platformRates)
         // Android AudioDeviceInfo rates describe the mixer route and may be
-        // incomplete for usbdevfs exclusive access. Only an open USB descriptor
-        // query may pre-select an exclusive fallback; otherwise let configure()
-        // attempt the source clock and verify it with the DAC handshake.
+        // incomplete for usbdevfs exclusive access (e.g. capping at 192 kHz on
+        // a 384 kHz DAC). Only an open USB descriptor query may pre-select an
+        // exclusive fallback; configureLocked still falls back to platformRates
+        // if the USB descriptor query itself returns empty.
         val fallbackHz = if (exclusiveWanted && dac != null && usbRates.isNotEmpty()) {
             selectExclusiveRateFallback(effectiveRateHz, usbRates)
         } else {
             null
         }
-        val device = if (!exclusiveWanted && (effectiveRateHz ?: 0) > 0) {
+        // Only a RUNNING exclusive stream may unpin the DAC: keying this on the wish dropped
+        // the route + BIT_PERFECT mixer preference on permission grant and muted internal direct.
+        val device = if (!exclusive && (effectiveRateHz ?: 0) > 0) {
             val dacId = dac?.deviceId ?: -1
             (if (dacId > 0) findOutputDevice(dacId) else null)
                 ?: audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.firstOrNull { it.isUsbOutput() }
         } else {
             null
         }
+        val routedRates = if (dac != null) platformRates else emptyList()
+        val androidRateOverride = if (isSpatial) {
+            null
+        } else if (routedRates.isNotEmpty() && effectiveRateHz != null && effectiveRateHz !in routedRates) {
+            selectExclusiveRateFallback(effectiveRateHz, routedRates) ?: effectiveRateHz
+        } else {
+            effectiveRateHz
+        }
         routedDacDeviceId = device?.id
         audioSinks.forEach { sink ->
             runCatching { sink.setPreferredDevice(if (exclusive) null else device) }
-            runCatching { sink.setOutputSampleRateOverride(if (isSpatial) null else effectiveRateHz) }
+            runCatching { sink.setPreferredDeviceSupportedRates(routedRates) }
+            runCatching { sink.setOutputSampleRateOverride(androidRateOverride) }
             runCatching { sink.setExclusiveFallbackRateHz(fallbackHz, effectiveRateHz) }
         }
         if (isSpatial && device == null && dac != null) {
@@ -529,7 +571,12 @@ internal fun MusicPlayer.updateSignalPath() {
         // Effective gain is what the sinks forwarded to AudioTrack: ducking
         // scales it without touching player.volume, so observe the sinks.
         val appVolume = if (initialized) {
-            val sinkVolume = audioSinks.minOfOrNull { sink ->
+            val activeSinks = if (outgoingPlayer != null) {
+                audioSinks
+            } else {
+                listOfNotNull(activePlayer?.let { playerToSink[it] }).ifEmpty { audioSinks }
+            }
+            val sinkVolume = activeSinks.minOfOrNull { sink ->
                 runCatching { sink.currentVolume() }.getOrDefault(1f)
             } ?: 1f
             minOf(if (playerUnity) 1f else 0f, sinkVolume)
@@ -598,6 +645,9 @@ internal fun MusicPlayer.updateSignalPath() {
                 bypassRequested = bitPerfectEnabled,
                 parametricEqActive = com.lastwave.app.playback.eq.ParametricEqNative.isEngaged(),
                 sourceLabel = srcLabel,
+                streamSource = if (initialized) {
+                    runCatching { player.currentMediaItem?.mediaMetadata?.extras?.getString("sourceName") }.getOrNull()
+                } else null,
                 sourceRateHz = sourceRateHz,
                 // The source row follows the same shared hi-res rule as the pill
                 // (resolveDepthForDisplay), so the dialog can never disagree
@@ -621,7 +671,7 @@ internal fun MusicPlayer.updateSignalPath() {
                 appVolume = exclusiveAppVolume,
                 systemVolume = sysVol,
                 systemVolumeMax = sysMax,
-                systemVolumeFixed = sysFixed || hardwareVolume,
+                systemVolumeFixed = sysFixed || hardwareVolume || (exclusive && exclusiveUsbOutput.isFixedBitPerfectVolume()),
                 dac = dac,
                 routedToDac = routedRequested,
                 routeVerified = exclusive && !clockFallback && exclusiveUsbOutput.isClockMatched(),

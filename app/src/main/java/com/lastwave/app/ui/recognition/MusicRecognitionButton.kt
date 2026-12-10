@@ -1,9 +1,18 @@
 package com.lastwave.app.ui.recognition
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,17 +25,26 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -34,12 +52,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -51,6 +72,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.lastwave.app.R
+import com.lastwave.app.data.recognition.AudioSourceDetector
 import com.lastwave.app.data.recognition.RecognizedSong
 import com.lastwave.app.ui.common.HeaderActionIcon
 
@@ -65,30 +87,86 @@ fun MusicRecognitionButton(key: String) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            viewModel.startWithProjectionResult(context, result.resultCode, result.data!!, autoRoute = true)
+        } else {
+            // User declined the capture prompt: fall back gracefully to microphone
+            viewModel.start(context = context)
+        }
+    }
+
+    val startCaptureFlow = {
+        val shouldUseInternal = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            AudioSourceDetector.shouldUseInternalPlaybackCapture(context)
+        if (shouldUseInternal) {
+            val mediaProjectionManager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+            val captureIntent = mediaProjectionManager?.createScreenCaptureIntent()
+            if (captureIntent != null) {
+                try {
+                    mediaProjectionLauncher.launch(captureIntent)
+                } catch (e: Exception) {
+                    viewModel.start(context = context)
+                }
+            } else {
+                viewModel.start(context = context)
+            }
+        } else {
+            viewModel.start(context = context)
+        }
+    }
+
+    val currentStartCaptureFlow by rememberUpdatedState(startCaptureFlow)
+    DisposableEffect(context, viewModel) {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        var hadInternalRoute = AudioSourceDetector.shouldUseInternalPlaybackCapture(context)
+        val callback = object : AudioDeviceCallback() {
+            private fun onDevicesChanged() {
+                val usesInternalRoute = AudioSourceDetector.shouldUseInternalPlaybackCapture(context)
+                val connectedInternalRoute = usesInternalRoute && !hadInternalRoute
+                hadInternalRoute = usesInternalRoute
+                if (connectedInternalRoute && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    viewModel.state.value == RecognitionState.Listening &&
+                    !viewModel.hasPlaybackCaptureGrant
+                ) {
+                    viewModel.dismiss(context)
+                    currentStartCaptureFlow()
+                }
+            }
+
+            override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = onDevicesChanged()
+            override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) = onDevicesChanged()
+        }
+        audioManager?.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+        onDispose { audioManager?.unregisterAudioDeviceCallback(callback) }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) viewModel.start() else viewModel.onPermissionDenied()
+        if (granted) startCaptureFlow() else viewModel.onPermissionDenied()
     }
     val begin = {
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        if (granted) viewModel.start() else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        if (granted) startCaptureFlow() else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
 
-    HeaderActionIcon(Icons.Filled.GraphicEq, stringResource(R.string.recognize_music), begin)
+    HeaderActionIcon(Icons.Rounded.GraphicEq, stringResource(R.string.recognize_music), begin)
 
     if (state != RecognitionState.Idle) {
         RecognitionSheet(
             state = state,
             onRetry = begin,
-            onDismiss = viewModel::dismiss,
+            onDismiss = { viewModel.dismiss(context) },
             onOpenSettings = {
                 context.startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
-                viewModel.dismiss()
+                viewModel.dismiss(context)
             },
-            onSearch = viewModel::searchFor,
+            onPlay = viewModel::playSong,
+            onAddToQueue = viewModel::addToQueue,
+            onPlayNext = viewModel::playNext,
         )
     }
 }
@@ -100,12 +178,15 @@ private fun RecognitionSheet(
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
     onOpenSettings: () -> Unit,
-    onSearch: (RecognizedSong) -> Unit,
+    onPlay: (RecognizedSong) -> Unit,
+    onAddToQueue: (RecognizedSong) -> Unit,
+    onPlayNext: (RecognizedSong) -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -146,8 +227,36 @@ private fun RecognitionSheet(
                             Text(song.album, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    Button(onClick = { onSearch(song) }, modifier = Modifier.fillMaxWidth()) {
-                        Text(stringResource(R.string.recognize_search))
+                    state.error?.let { error ->
+                        Text(
+                            stringResource(error.messageRes()),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    if (state.isResolving) {
+                        CircularProgressIndicator(modifier = Modifier.size(32.dp))
+                        Text(stringResource(R.string.pd_loading), style = MaterialTheme.typography.bodyMedium)
+                    } else {
+                        Button(onClick = { onPlay(song) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                            Text(stringResource(R.string.menu_quick_play), modifier = Modifier.padding(start = 8.dp))
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            RecognitionActionTile(
+                                icon = Icons.Rounded.QueueMusic,
+                                label = stringResource(R.string.menu_add_queue),
+                                modifier = Modifier.weight(1f),
+                                onClick = { onAddToQueue(song) },
+                            )
+                            RecognitionActionTile(
+                                icon = Icons.Rounded.QueuePlayNext,
+                                label = stringResource(R.string.menu_quick_play_next),
+                                modifier = Modifier.weight(1f),
+                                onClick = { onPlayNext(song) },
+                            )
+                        }
                     }
                     TextButton(onClick = onDismiss) { Text(stringResource(R.string.recognize_close)) }
                 }
@@ -171,6 +280,20 @@ private fun RecognitionSheet(
                 }
                 RecognitionState.Idle -> Unit
             }
+        }
+    }
+}
+
+@Composable
+private fun RecognitionActionTile(icon: ImageVector, label: String, modifier: Modifier, onClick: () -> Unit) {
+    FilledTonalButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier.heightIn(min = 64.dp),
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
+            Text(label, style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.Center)
         }
     }
 }
@@ -203,7 +326,7 @@ private fun PulsingMic() {
             Modifier.size(72.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Filled.Mic, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(40.dp))
+            Icon(Icons.Rounded.Mic, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(40.dp))
         }
     }
 }
@@ -215,4 +338,5 @@ private fun RecognitionError.messageRes() = when (this) {
     RecognitionError.NO_MATCH -> R.string.recognize_error_no_match
     RecognitionError.RATE_LIMITED -> R.string.recognize_error_rate_limited
     RecognitionError.NETWORK -> R.string.recognize_error_network
+    RecognitionError.PLAYBACK -> R.string.recognize_error_playback
 }

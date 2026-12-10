@@ -3,7 +3,6 @@ package com.lastwave.app.playback
 import android.content.Context
 import android.content.Intent
 import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -210,9 +209,17 @@ data class MusicPlayerState(
     val pitch: Float = 1f,
     val bitrateKbps: Int? = null,
     val audioCodec: String? = null,
+    /** Service the current audio streams from ("TIDAL", "YouTube", "Local"…); null when unknown. */
+    val streamOrigin: String? = null,
+    /** Media id TIDAL searched for and did not have; the badge says so while it is current. */
+    val notOnTidalMediaId: String? = null,
     val isLossless: Boolean = false,
     val bitDepth: Int? = null,
     val samplingRateKHz: Double? = null,
+    /** Resolved download-compatible tier (`LosslessMusicApi.QUALITY_*`) for the active stream. */
+    val playingQualityTier: Int? = null,
+    /** True while [MusicPlayer.scheduleQualityUpgrade] has an active upgrade resolution job. */
+    val isQualityUpgradePending: Boolean = false,
     val sleepTimerRemainingMs: Long? = null,
     val error: String? = null,
     val isJamActive: Boolean = false,
@@ -280,6 +287,7 @@ internal fun MusicPlayerState.withSubsystemStateFrom(live: MusicPlayerState): Mu
         deckBlendTelemetry = live.deckBlendTelemetry,
         isCrossfading = live.isCrossfading,
         qualitySwitch = live.qualitySwitch,
+        isQualityUpgradePending = live.isQualityUpgradePending,
         isJamActive = live.isJamActive,
         appVolume = live.appVolume,
         isCasting = live.isCasting,
@@ -302,6 +310,7 @@ internal const val POSITION_PERSIST_INTERVAL_MS = 5_000L
 internal const val MAX_PERSISTED_QUEUE_SIZE = 200
 internal const val RESTORED_PREVIOUS_TRACKS = 50
 internal const val PLAYBACK_SESSION_KEY = "active_session"
+internal const val PLAYBACK_POSITION_KEY = "position_ms"
 /** Persisted Bit-Perfect volume session (survives process restarts). */
 internal const val KEY_VOLUME_MANAGED = "bitperfect_volume_managed"
 internal const val KEY_VOLUME_SAVED = "bitperfect_volume_saved"

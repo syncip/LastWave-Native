@@ -126,7 +126,7 @@ class AppUpdateManager @Inject constructor(
             }
             try {
                 val request = Request.Builder()
-                    .url("https://api.github.com/repos/Clash-Projects/LastWave-native/releases/latest")
+                    .url("https://api.github.com/repos/$RELEASES_REPO/releases/latest")
                     .header("Accept", "application/vnd.github.v3+json")
                     .header("User-Agent", "LastWave-Android")
                     .build()
@@ -149,7 +149,7 @@ class AppUpdateManager @Inject constructor(
                 val body = response.body?.string().orEmpty()
                 val json = JSONObject(body)
                 val tagName = json.optString("tag_name", "")
-                val releaseUrl = json.optString("html_url", "https://github.com/Clash-Projects/LastWave-native/releases")
+                val releaseUrl = json.optString("html_url", "https://github.com/$RELEASES_REPO/releases")
                 val releaseNotes = json.optString("body", "")
                 val releaseTitle = json.optString("name", "")
                 val publishedAt = json.optString("published_at", "")
@@ -179,6 +179,9 @@ class AppUpdateManager @Inject constructor(
                     isUncompressed = isUncompressedBuild(),
                     sdkInt = Build.VERSION.SDK_INT,
                     isVivoOrigin = BuildConfig.VIVO_ORIGIN,
+                    isTv = context.packageManager.getApplicationInfo(
+                        context.packageName, android.content.pm.PackageManager.GET_META_DATA,
+                    ).metaData?.getBoolean("com.lastwave.app.TV_BUILD", false) == true,
                 )
                 val downloadUrl = bestAsset?.downloadUrl ?: releaseUrl
                 val downloadFileName = bestAsset?.name
@@ -241,7 +244,7 @@ class AppUpdateManager @Inject constructor(
     /** The release page, for the dialog's GitHub button. */
     fun openReleasePage(context: Context) {
         val targetUrl = _updateInfo.value.releaseUrl.ifBlank {
-            "https://github.com/Clash-Projects/LastWave-native/releases"
+            "https://github.com/$RELEASES_REPO/releases"
         }
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -467,11 +470,17 @@ class AppUpdateManager @Inject constructor(
             isUncompressed: Boolean,
             sdkInt: Int,
             isVivoOrigin: Boolean = false,
+            isTv: Boolean = false,
         ): ReleaseAsset? {
             // The vivo build is a different package: installing the other APK
             // would add a second app instead of updating, so each build only
             // ever picks from its own pool.
-            val apkAssets = assets.filter {
+            fun isTvAsset(asset: ReleaseAsset): Boolean =
+                Regex("(?:^|[-_])tv(?:[-_.]|$)", RegexOption.IGNORE_CASE).containsMatchIn(asset.name)
+            val tvAssets = assets.filter { isTvAsset(it) && it.name.endsWith(".apk", true) && it.downloadUrl.isNotBlank() }
+            // A TV update must never replace the remote UI with a phone APK (or vice versa).
+            if (isTv) return tvAssets.firstOrNull()
+            val apkAssets = assets.filter { !isTvAsset(it) &&
                 it.name.endsWith(".apk", ignoreCase = true) && it.downloadUrl.isNotBlank() &&
                     (classifyAsset(it.name) == ApkVariant.VIVO_ORIGIN) == isVivoOrigin
             }
@@ -519,3 +528,6 @@ class AppUpdateManager @Inject constructor(
         }
     }
 }
+
+/** This fork's releases: upstream's APKs are signed differently and would drop the TIDAL build. */
+private const val RELEASES_REPO = "syncip/LastWave-Native"

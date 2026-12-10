@@ -15,6 +15,7 @@ import com.lastwave.app.data.local.MiscSettings
 import com.lastwave.app.data.local.SettingsPreferences
 import com.lastwave.app.data.local.ThemePreferences
 import com.lastwave.app.data.local.ThemePrefs
+import com.lastwave.app.data.local.SavedAccentPreset
 import com.lastwave.app.ui.theme.Md3SchemeBuilder
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -53,7 +55,7 @@ data class ThemeUiState(
     /** Experimental liquid-glass materials (Settings → Experimental). When
      *  true, container roles in [colorScheme] are semi-translucent and the
      *  chrome surfaces get specular glass dressing. */
-    val liquidGlass: Boolean = true,
+    val liquidGlass: Boolean = false,
     val md3NavBar: Boolean = false,
     val hideNavTabs: Boolean = false,
     /** Haptic feedback on taps, buttons, toggles and gestures (Settings toggle). */
@@ -65,7 +67,7 @@ data class ThemeUiState(
     val isNowPlayingThemed: Boolean = false,
     /** Dedicated LastWave Signature Theme inspired by the app logo icon (#C9FB00 & #012226). */
     val isLastWaveTheme: Boolean = false,
-    val useLegacyColors: Boolean = false,
+    val useLegacyColors: Boolean = true,
     val appIcon: AppIcon = AppIcon.DEFAULT,
 )
 
@@ -235,16 +237,20 @@ class ThemeRepository @Inject constructor(
         }.getOrNull()
     }
 
+    // Every key lives in one DataStore, so any unrelated write re-emitted both flows;
+    // each rebuild made new ColorSchemes and recomposed the whole app mid-navigation.
     val uiState: StateFlow<ThemeUiState> = combine(
-        themePreferences.prefs,
+        themePreferences.prefs.distinctUntilChanged(),
         dynamicHex,
         nowPlayingAccent,
-        settingsPreferences.settings,
+        settingsPreferences.settings.distinctUntilChangedBy {
+            Triple(it.dynamicNowPlayingEnabled, it.useCustomFont, it.useBoldFont)
+        },
     ) { prefs: ThemePrefs, dynamic: String?, nowPlaying: ArtworkAccent?, misc: MiscSettings ->
         val isAmoled = prefs.amoled
         val isGlass = prefs.liquidGlass
         val isLastWave = prefs.lastWaveTheme
-        val useLegacy = prefs.useLegacyColors
+        val useLegacy = true
         val nowPlayingActive = misc.dynamicNowPlayingEnabled && nowPlaying != null && !isLastWave
         // Real wallpaper Monet on S+. Built here (not only in LastWaveTheme)
         // so widgets and the media notification use the same colors as the UI.
@@ -281,7 +287,7 @@ class ThemeRepository @Inject constructor(
         // The cover owns the palette while there is one: blended 40% into the
         // wallpaper theme and muted, every song ended up the same generic tint.
         val (darkScheme, lightScheme) = if (nowPlayingActive) {
-            Md3SchemeBuilder.buildArtworkSchemes(nowPlaying!!.seed, nowPlaying.second, isAmoled, useLegacy)
+            Md3SchemeBuilder.buildArtworkSchemes(nowPlaying!!.seed, amoled = isAmoled, useLegacyColors = useLegacy)
         } else {
             baseDark to baseLight
         }
@@ -308,22 +314,27 @@ class ThemeRepository @Inject constructor(
         applicationScope,
         SharingStarted.Eagerly,
         ThemeUiState(
-            darkColorScheme = Md3SchemeBuilder.buildDarkScheme("#E03030", false, true),
-            lightColorScheme = Md3SchemeBuilder.buildLightScheme("#E03030", true),
+            darkColorScheme = Md3SchemeBuilder.buildDarkScheme("#006B58", false, false, useLegacyColors = true),
+            lightColorScheme = Md3SchemeBuilder.buildLightScheme("#006B58", false),
             themeMode = ThemeMode.SYSTEM,
-            colorScheme = Md3SchemeBuilder.buildDarkScheme("#E03030", false, true),
+            colorScheme = Md3SchemeBuilder.buildDarkScheme("#006B58", false, false, useLegacyColors = true),
             amoled = false,
-            mode = AccentMode.MANUAL,
-            accentColorHex = "#E03030",
+            mode = AccentMode.DYNAMIC,
+            accentColorHex = "#006B58",
             useCustomFont = true,
-            liquidGlass = true,
+            liquidGlass = false,
             md3NavBar = false,
             hideNavTabs = false,
             isLastWaveTheme = false,
-            useLegacyColors = false,
+            useLegacyColors = true,
             appIcon = AppIcon.DEFAULT,
         ),
     )
+
+    val savedAccentPresets: StateFlow<List<SavedAccentPreset>> = themePreferences.prefs
+        .map { it.savedAccentPresets }
+        .distinctUntilChanged()
+        .stateIn(applicationScope, SharingStarted.Eagerly, emptyList())
 
     suspend fun setThemeMode(mode: ThemeMode) {
         themePreferences.setThemeMode(mode)
@@ -349,6 +360,14 @@ class ThemeRepository @Inject constructor(
     suspend fun setManualAccent(color: Color) {
         val hex = color.toHex()
         themePreferences.setManualAccent(hex, hex)
+    }
+
+    suspend fun saveAccentPreset(preset: SavedAccentPreset) {
+        themePreferences.saveAccentPreset(preset)
+    }
+
+    suspend fun deleteAccentPreset(name: String) {
+        themePreferences.deleteAccentPreset(name)
     }
 
     suspend fun setMode(mode: AccentMode) {

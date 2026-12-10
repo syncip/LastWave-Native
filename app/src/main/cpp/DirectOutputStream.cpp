@@ -1,3 +1,23 @@
+/*
+ * Copyright (C) 2026 LastWave Authors (https://github.com/Clash-Projects/LastWave-Native)
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * This file is part of LastWave.
+ *
+ * LastWave is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, version 3 of the License.
+ *
+ * LastWave is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LastWave. If not, see <https://www.gnu.org/licenses/>.
+ */
+
 #include "DirectOutputStream.h"
 
 #include <oboe/OboeExtensions.h>
@@ -291,6 +311,12 @@ bool DirectOutputStream::start() noexcept {
     const auto result = stream_->requestStart();
     if (result != oboe::Result::OK) {
         __android_log_print(ANDROID_LOG_WARN, kTag, "start failed: %s", oboe::convertToText(result));
+        if (result == oboe::Result::ErrorDisconnected ||
+            result == oboe::Result::ErrorInvalidState ||
+            stream_->getState() == oboe::StreamState::Disconnected) {
+            alive_.store(false, std::memory_order_release);
+            started_.store(false, std::memory_order_release);
+        }
         return false;
     }
     started_.store(true, std::memory_order_release);

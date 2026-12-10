@@ -1,3 +1,23 @@
+/*
+ * Copyright (C) 2026 LastWave Authors (https://github.com/Clash-Projects/LastWave-Native)
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * This file is part of LastWave.
+ *
+ * LastWave is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, version 3 of the License.
+ *
+ * LastWave is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LastWave. If not, see <https://www.gnu.org/licenses/>.
+ */
+
 package com.lastwave.app.playback
 
 import android.media.AudioManager
@@ -30,6 +50,8 @@ data class UsbDacInfo(
 /** Raw inputs for [evaluateSignalPath]; snapshot on the main thread. */
 data class SignalPathInput(
     val sourceLabel: String,
+    /** Where the stream came from: "YouTube Music", "JioSaavn" or the addon's name. */
+    val streamSource: String? = null,
     val sourceRateHz: Int?,
     val sourceBitDepth: Int?,
     val isLossless: Boolean,
@@ -94,6 +116,7 @@ data class SignalPathReport(
     val checks: List<PathCheck>,
     val bitPerfect: Boolean,
     val sourceLabel: String,
+    val streamSource: String? = null,
     val sourceRateHz: Int?,
     val sourceBitDepth: Int? = null,
     val appRateHz: Int,
@@ -360,6 +383,11 @@ fun evaluateSignalPath(i: SignalPathInput): SignalPathReport {
     val internal = i.internalDirect
     if (internal != null) {
         checks += when {
+            internal.backend == InternalBackend.QUALCOMM_DIRECT -> PathCheck(
+                R.string.signal_label_mixer,
+                R.string.signal_detail_internal_mixer_qualcomm_direct,
+                passed = true,
+            )
             internal.backend == InternalBackend.DIRECT_TRACK && internal.directVerified -> PathCheck(
                 R.string.signal_label_mixer,
                 R.string.signal_detail_internal_mixer_direct_track,
@@ -559,6 +587,8 @@ private fun finishReport(
 
     val engine = when {
         i.usbExclusiveActive -> "USB Exclusive Output"
+        internal?.backend == InternalBackend.QUALCOMM_DIRECT -> "Direct HAL (Qualcomm DIRECT)"
+        internal?.backend == InternalBackend.DIRECT_TRACK -> "Direct PCM (AudioTrack)"
         internal != null -> "Direct HAL (AAudio MMAP)"
         i.platformBitPerfectConfigured -> "Android Bit-Perfect Output"
         else -> "Android AudioTrack"
@@ -611,8 +641,9 @@ private fun finishReport(
 
     val fidelity = when {
         isBp -> 100
-        i.usbExclusiveActive -> 85
-        internal != null -> 80
+        // Unchanged into the phone's HAL; short of 100 only because a vendor DSP after it is unverifiable.
+        internal != null && checks.all { it.passed } -> 95
+        i.usbExclusiveActive || internal != null -> 85
         else -> 65
     }
 
@@ -622,6 +653,7 @@ private fun finishReport(
         checks = checks,
         bitPerfect = isBp,
         sourceLabel = i.sourceLabel,
+        streamSource = i.streamSource,
         sourceRateHz = src,
         sourceBitDepth = i.sourceBitDepth,
         appRateHz = app ?: 0,
@@ -651,10 +683,41 @@ private fun finishReport(
     )
 }
 
+/** Output mode shown in the signal path pill. */
+enum class SignalMode(val labelRes: Int) {
+    BIT_PERFECT(R.string.signal_bit_perfect),
+    DIRECT(R.string.signal_mode_direct),
+    DIRECT_EQ(R.string.signal_mode_direct_eq),
+    DIRECT_BLUETOOTH(R.string.signal_mode_direct_bt),
+    DAC_RESAMPLED(R.string.signal_resampled_dac),
+    MIXER(R.string.signal_mode_mixer),
+    MIXER_EQ(R.string.signal_mode_mixer_eq),
+}
+
+/**
+ * The pill names the path, not the purity verdict: a lossy source or a lowered
+ * volume still bypasses the mixer, so it says DIRECT instead of CHECK PATH.
+ */
+fun signalMode(report: SignalPathReport): SignalMode {
+    val internal = report.internalSession
+    val mixerBypassed = report.usbExclusiveActive || (internal != null &&
+        (internal.backend != InternalBackend.DIRECT_TRACK || internal.directVerified))
+    return when {
+        report.bitPerfect -> SignalMode.BIT_PERFECT
+        internal?.route == InternalRoute.BLUETOOTH && internal.directVerified -> SignalMode.DIRECT_BLUETOOTH
+        report.clockFallbackResampled && !report.internalDirectActive -> SignalMode.DAC_RESAMPLED
+        mixerBypassed && report.parametricEqActive -> SignalMode.DIRECT_EQ
+        mixerBypassed -> SignalMode.DIRECT
+        report.parametricEqActive -> SignalMode.MIXER_EQ
+        else -> SignalMode.MIXER
+    }
+}
+
 /** One sentence per refusal reason, shown as the "Internal direct output" row. */
 fun internalFailureDetail(reason: InternalDirectReason): Int = when (reason) {
     InternalDirectReason.BLUETOOTH -> R.string.internal_reason_bluetooth
     InternalDirectReason.USB -> R.string.internal_reason_usb
+    InternalDirectReason.ANDROID_AUTO -> R.string.internal_reason_android_auto
     InternalDirectReason.EXCLUSIVE_REFUSED -> R.string.internal_reason_exclusive_refused
     InternalDirectReason.NO_AAUDIO -> R.string.internal_reason_no_aaudio
     InternalDirectReason.ANDROID_TOO_OLD -> R.string.internal_reason_android_old

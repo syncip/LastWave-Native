@@ -19,7 +19,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
@@ -30,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
@@ -43,6 +45,8 @@ import com.lastwave.app.ui.theme.LocalIsDarkTheme
 import com.lastwave.app.ui.theme.LocalLiquidGlass
 import com.lastwave.app.ui.theme.isLiquidGlassBackdropSupported
 import com.lastwave.app.ui.theme.headerLiquidGlass
+import com.lastwave.app.ui.theme.GlassEdge
+import com.lastwave.app.ui.theme.hideGlassEdgeRim
 import com.lastwave.app.ui.theme.liquidGlassSource
 import com.lastwave.app.ui.theme.rememberLayerBackdrop
 
@@ -82,6 +86,7 @@ fun ExpressiveHeader(
     /** Extra row drawn inside the same glass pane, under the title row
      *  (e.g. Home's chip strip), full width with no side padding. */
     bottomContent: (@Composable ColumnScope.() -> Unit)? = null,
+    titleContent: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val liquidGlass = LocalLiquidGlass.current
@@ -122,16 +127,25 @@ fun ExpressiveHeader(
         Surface(
             shape = if (isTransparent) RectangleShape else HeaderShape,
             color = resolvedContainerColor,
-            tonalElevation = if (useGlass || isTransparent) 0.dp else 2.dp,
+            tonalElevation = 0.dp,
             shadowElevation = if (useGlass || isTransparent) 0.dp else 4.dp,
             modifier = Modifier
                 .fillMaxWidth()
+                // Let the glass side rails paint into the screen, beyond the header bounds.
+                .graphicsLayer { clip = false }
                 .then(
                     if (useGlass && effectiveBackdrop != null) {
                         Modifier.headerLiquidGlass(
                             backdrop = effectiveBackdrop,
                             shape = HeaderShape,
                         )
+                    } else {
+                        Modifier
+                    }
+                )
+                .then(
+                    if (useGlass && !isTransparent) {
+                        Modifier.hideGlassEdgeRim(GlassEdge.Top, backgroundColor)
                     } else {
                         Modifier
                     }
@@ -158,6 +172,7 @@ fun ExpressiveHeader(
                     if (onBack != null) {
                         FilledTonalIconButton(
                             onClick = onBack,
+                            shapes = IconButtonDefaults.shapes(),
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
                                 containerColor = if (useGlass) Color.White.copy(alpha = if (isDark) 0.12f else 0.20f)
                                 else MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -165,22 +180,26 @@ fun ExpressiveHeader(
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                             ),
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
                         }
                         Spacer(Modifier.width(12.dp))
                     }
 
                     Column(Modifier.weight(1f)) {
-                        Text(
-                            title,
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = if (useGlass) (if (isDark) Color.White else Color.Black)
-                            else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        if (titleContent != null) {
+                            titleContent()
+                        } else {
+                            Text(
+                                title,
+                                style = MaterialTheme.typography.headlineMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = if (useGlass) (if (isDark) Color.White else Color.Black)
+                                else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         subtitle?.let {
                             Text(
                                 it,
@@ -205,7 +224,8 @@ fun ExpressiveHeader(
 }
 
 /**
- * A trailing action icon for [ExpressiveHeader] styled with glass-compatible translucent tonal styling.
+ * A trailing action icon for [ExpressiveHeader] styled with glass-compatible translucent tonal styling
+ * or solid tonal container styling when Liquid Glass is off.
  */
 @Composable
 fun HeaderActionIcon(
@@ -217,6 +237,7 @@ fun HeaderActionIcon(
     val isDark = LocalIsDarkTheme.current
     FilledTonalIconButton(
         onClick = onClick,
+        shapes = IconButtonDefaults.shapes(),
         colors = IconButtonDefaults.filledTonalIconButtonColors(
             containerColor = if (isGlass) Color.White.copy(alpha = if (isDark) 0.12f else 0.20f)
             else MaterialTheme.colorScheme.surfaceContainerHighest,

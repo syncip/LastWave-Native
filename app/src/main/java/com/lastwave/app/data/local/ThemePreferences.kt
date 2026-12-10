@@ -7,8 +7,15 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
+
+@Serializable
+data class SavedAccentPreset(val name: String, val hex: String)
 
 enum class AccentMode(val storageValue: String) {
     MANUAL("manual"),
@@ -17,7 +24,7 @@ enum class AccentMode(val storageValue: String) {
 
     companion object {
         fun fromStorage(value: String?): AccentMode =
-            entries.firstOrNull { it.storageValue == value } ?: MANUAL
+            entries.firstOrNull { it.storageValue == value } ?: DYNAMIC
     }
 }
 
@@ -34,12 +41,12 @@ enum class ThemeMode(val storageValue: String) {
 
 data class ThemePrefs(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val accentColor: String = "#E03030",
-    val accentLight: String = "#FF6060",
-    val accentMode: AccentMode = AccentMode.MANUAL,
+    val accentColor: String = "#006B58",
+    val accentLight: String = "#5ADBBC",
+    val accentMode: AccentMode = AccentMode.DYNAMIC,
     val amoled: Boolean = false,
-    /** iOS-style liquid-glass materials. Enabled by default. */
-    val liquidGlass: Boolean = true,
+    /** Optional translucent glass chrome. Off by default for clean Material You Expressive surfaces. */
+    val liquidGlass: Boolean = false,
     /** Optional compact Material 3 floating dock instead of the standard bottom tabs. */
     val md3NavBar: Boolean = false,
     /** Whether bottom navigation tabs are completely hidden. */
@@ -48,8 +55,9 @@ data class ThemePrefs(
     val uiHaptics: Boolean = true,
     /** Dedicated LastWave Signature Theme inspired by the app logo icon (#C9FB00 & #012226). */
     val lastWaveTheme: Boolean = false,
-    val useLegacyColors: Boolean = false,
+    val useLegacyColors: Boolean = true,
     val appIcon: AppIcon = AppIcon.DEFAULT,
+    val savedAccentPresets: List<SavedAccentPreset> = emptyList(),
 )
 
 @Singleton
@@ -69,6 +77,7 @@ class ThemePreferences @Inject constructor(
         val LASTWAVE_THEME = booleanPreferencesKey("lw_lastwave_theme")
         val USE_LEGACY_COLORS = booleanPreferencesKey("lw_useLegacyColors")
         val APP_ICON = stringPreferencesKey("lw_app_icon")
+        val SAVED_ACCENT_PRESETS = stringPreferencesKey("lw_saved_accent_presets")
     }
 
     val prefs: Flow<ThemePrefs> = dataStore.data
@@ -76,17 +85,22 @@ class ThemePreferences @Inject constructor(
         .map { p ->
             ThemePrefs(
                 themeMode = ThemeMode.fromStorage(p.readSafely(Keys.THEME_MODE)),
-                accentColor = p.readSafely(Keys.ACCENT_COLOR) ?: "#E03030",
-                accentLight = p.readSafely(Keys.ACCENT_LIGHT) ?: "#FF6060",
+                accentColor = p.readSafely(Keys.ACCENT_COLOR) ?: "#006B58",
+                accentLight = p.readSafely(Keys.ACCENT_LIGHT) ?: "#5ADBBC",
                 accentMode = AccentMode.fromStorage(p.readSafely(Keys.ACCENT_MODE)),
                 amoled = p.readSafely(Keys.AMOLED) ?: false,
-                liquidGlass = p.readSafely(Keys.LIQUID_GLASS) ?: true,
+                liquidGlass = p.readSafely(Keys.LIQUID_GLASS) ?: false,
                 md3NavBar = p.readSafely(Keys.MD3_NAV_BAR) ?: false,
                 hideNavTabs = p.readSafely(Keys.HIDE_NAV_TABS) ?: false,
                 uiHaptics = p.readSafely(Keys.UI_HAPTICS) ?: true,
                 lastWaveTheme = p.readSafely(Keys.LASTWAVE_THEME) ?: false,
-                useLegacyColors = p.readSafely(Keys.USE_LEGACY_COLORS) ?: false,
+                useLegacyColors = true,
                 appIcon = AppIcon.fromId(p.readSafely(Keys.APP_ICON)),
+                savedAccentPresets = runCatching {
+                    Json.decodeFromString<List<SavedAccentPreset>>(
+                        p.readSafely(Keys.SAVED_ACCENT_PRESETS).orEmpty(),
+                    )
+                }.getOrDefault(emptyList()),
             )
         }
 
@@ -100,6 +114,32 @@ class ThemePreferences @Inject constructor(
             it[Keys.ACCENT_LIGHT] = light
             it[Keys.ACCENT_MODE] = AccentMode.MANUAL.storageValue
             it[Keys.LASTWAVE_THEME] = false
+        }
+    }
+
+    suspend fun saveAccentPreset(preset: SavedAccentPreset) {
+        dataStore.edit { preferences ->
+            val current = runCatching {
+                Json.decodeFromString<List<SavedAccentPreset>>(
+                    preferences[Keys.SAVED_ACCENT_PRESETS].orEmpty(),
+                )
+            }.getOrDefault(emptyList())
+            preferences[Keys.SAVED_ACCENT_PRESETS] = Json.encodeToString(
+                current.filterNot { it.name.equals(preset.name, ignoreCase = true) } + preset,
+            )
+        }
+    }
+
+    suspend fun deleteAccentPreset(name: String) {
+        dataStore.edit { preferences ->
+            val current = runCatching {
+                Json.decodeFromString<List<SavedAccentPreset>>(
+                    preferences[Keys.SAVED_ACCENT_PRESETS].orEmpty(),
+                )
+            }.getOrDefault(emptyList())
+            preferences[Keys.SAVED_ACCENT_PRESETS] = Json.encodeToString(
+                current.filterNot { it.name.equals(name, ignoreCase = true) },
+            )
         }
     }
 

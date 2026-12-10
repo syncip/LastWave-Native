@@ -22,6 +22,8 @@ import kotlin.jvm.functions.Function1
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.json.Json
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -51,6 +53,7 @@ class InnerTubeXStreamExtractor @Inject constructor(
         visitorData: String?,
         authScope: String,
         maxBitrateBps: Int? = null,
+        premium: Boolean = false,
     ): YouTubeAudioStream? = withContext(Dispatchers.IO) {
         val stack = runtime ?: return@withContext null
         try {
@@ -59,22 +62,16 @@ class InnerTubeXStreamExtractor @Inject constructor(
             setProperty(stack.innerTube, "Cookie", ytAuth.cookieHeaderValue())
             setProperty(stack.innerTube, "UseLoginForBrowse", connection.isConnected)
 
-            val hints = newInstance("com.metrolist.innertubex.extraction.ContentHints")
-            val withCapabilities = hints.javaClass.methods.firstOrNull {
-                it.name == "withStreamCapabilities" && it.parameterCount == 3
-            } ?: return@withContext null
-            // (allowHls, allowSabr, allowBoundedRange). The Media3 graph consumes
-            // HTTP/HLS URLs, so SABR stays off. Bounded ranges are ON, as in
-            // Metrolist: ChunkedRangeDataSource fetches every googlevideo URL in
-            // <=512 KB ranges, which is exactly what the token-free ANDROID_VR
-            // clients need to play a whole song. With it off, InnerTubeX
-            // skipped those clients entirely.
-            val constrainedHints = withCapabilities.invoke(hints, true, false, true)
+            val constrainedHints = innerTubeXContentHints(premium) ?: return@withContext null
             // AUTO ranks Opus (webm) first, then the best of it; HIGH is a plain
             // max-by-listed-bitrate that kept landing on AAC 128 (itag 140) when
             // YouTube listed it a few kbps above Opus. HIGH only matters for
-            // InnerTubeX's Premium path, which is not used here.
-            val quality = if (maxBitrateBps == null) "AUTO" else "LOW"
+            // InnerTubeX's Premium path, used only by the premium-first attempt.
+            val quality = when {
+                premium -> "HIGH"
+                maxBitrateBps == null -> "AUTO"
+                else -> "LOW"
+            }
             val audioQuality = enumValue("com.metrolist.innertubex.extraction.AudioQuality", quality)
             val now = System.currentTimeMillis()
             failedProfilesUntil.entries.removeIf { it.value <= now }
@@ -133,7 +130,7 @@ class InnerTubeXStreamExtractor @Inject constructor(
         } catch (error: kotlinx.coroutines.CancellationException) {
             throw error
         } catch (error: Exception) {
-            Log.w(TAG, "stage=cipher-context error=${error.javaClass.simpleName} cause=${error.cause?.javaClass?.simpleName}")
+            Log.w(TAG, "stage=cipher-context error=${error.javaClass.simpleName} cause=${error.cause?.javaClass?.simpleName}", error)
             null
         }
     }
@@ -254,13 +251,96 @@ class InnerTubeXStreamExtractor @Inject constructor(
     private val cipherRefreshScope =
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
 
+    /** SABR streams handed to the player, by their placeholder URL; bounded, least recently used out. */
+    private val sabrTracks = object : LinkedHashMap<String, SabrTrack>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SabrTrack>?) = size > 32
+    }
+
+    fun sabrTrack(url: String): SabrTrack? = synchronized(sabrTracks) { sabrTracks[url] }
+
+    /**
+     * InnerTubeX's SABR audio stream for [track], starting at [initialPlayerTimeMs].
+     * [playbackPositionMs] paces its readahead, as the SABR server expects.
+     */
+    fun sabrChunks(track: SabrTrack, initialPlayerTimeMs: Long, playbackPositionMs: () -> Long): Flow<SabrPiece> {
+        val stack = checkNotNull(runtime) { "InnerTubeX unavailable" }
+        val type = Class.forName("com.metrolist.innertubex.sabr.SabrAudioStream")
+        val constructor = type.declaredConstructors.first {
+            it.parameterTypes.last().name == "kotlin.jvm.internal.DefaultConstructorMarker"
+        }
+        // (httpClient, bootstrap, maxRequestsWithoutProgress, playbackPositionMs,
+        // onResponse, requestRetryDelay, initialPlayerTimeMs, logger[, tokenSupplier]);
+        // everything not given here takes the library default.
+        val given = mapOf(0 to stack.httpClient, 1 to track.bootstrap, 3 to playbackPositionMs, 6 to initialPlayerTimeMs)
+        val count = constructor.parameterCount - 2
+        val arguments = arrayOfNulls<Any?>(constructor.parameterCount)
+        var mask = 0
+        for (index in 0 until count) {
+            if (index in given) {
+                arguments[index] = given[index]
+            } else {
+                mask = mask or (1 shl index)
+                arguments[index] = when (constructor.parameterTypes[index]) {
+                    Int::class.javaPrimitiveType -> 0
+                    Long::class.javaPrimitiveType -> 0L
+                    Boolean::class.javaPrimitiveType -> false
+                    else -> null
+                }
+            }
+        }
+        arguments[count] = mask
+        val stream = constructor.newInstance(*arguments)
+        @Suppress("UNCHECKED_CAST")
+        val chunks = type.getMethod("chunks").invoke(stream) as Flow<Any>
+        return chunks.map { chunk ->
+            val startMs = readLong(chunk, "getStartMs")
+            val durationMs = readLong(chunk, "getDurationMs")
+            SabrPiece(
+                data = readValue(chunk, "getData") as ByteArray,
+                startByte = readLong(chunk, "getStartRange") ?: error("SABR chunk without range"),
+                isInitialization = readValue(chunk, "isInitialization") == true,
+                endMs = if (startMs != null && durationMs != null) startMs + durationMs else null,
+            )
+        }
+    }
+
+    private fun Any.toSabrAudioStream(videoId: String, authScope: String): YouTubeAudioStream? {
+        val bootstrap = readValue(this, "getSabrBootstrap") ?: return null
+        val mime = (readString(bootstrap, "getMimeType") ?: readString(this, "getMimeType")).orEmpty()
+        val url = "$SABR_URL_PREFIX$videoId/${UUID.randomUUID()}"
+        val durationMs = readLong(bootstrap, "getDurationMs")?.takeIf { it > 0 }
+        val contentLength = readLong(bootstrap, "getContentLengthBytes")?.takeIf { it > 0 }
+        synchronized(sabrTracks) { sabrTracks[url] = SabrTrack(videoId, bootstrap, durationMs, contentLength) }
+        val profile = readString(this, "getProfileId").orEmpty().ifBlank { readString(this, "getClientName").orEmpty() }
+        return YouTubeAudioStream(
+            videoId = videoId,
+            url = url,
+            itag = readValue(bootstrap, "getAudioFormat")?.let { readInt(it, "getItag") },
+            mimeType = mime.substringBefore(';').trim().ifBlank { null },
+            codec = readString(this, "getCodecs") ?: CODECS.find(mime)?.groupValues?.get(1),
+            bitrate = readInt(this, "getBitrate") ?: 0,
+            sampleRateHz = readInt(this, "getSampleRate"),
+            durationMs = durationMs,
+            contentLength = contentLength,
+            isAdaptive = false,
+            clientProfile = "INNERTUBEX:${profile.ifBlank { "SABR" }}",
+            authScope = authScope,
+            expiresAtEpochMs = readString(bootstrap, "getServerAbrStreamingUrl")?.let(::extractExpiry)
+                ?: (System.currentTimeMillis() + UNKNOWN_STREAM_EXPIRY_TTL_MS),
+            isDrc = readValue(bootstrap, "isDrc") == true,
+        )
+    }
+
     private fun Any.toAudioStream(videoId: String, authScope: String): YouTubeAudioStream? {
         val url = readString(this, "getAudioUrl").orEmpty()
-        if (url.isBlank() || url.startsWith("sabr:", ignoreCase = true)) return null
+        if (url.isBlank() || url.startsWith("sabr:", ignoreCase = true)) return toSabrAudioStream(videoId, authScope)
         val mime = readString(this, "getMimeType")?.substringBefore(';')?.trim().orEmpty()
         val isHls = mime.equals("application/x-mpegurl", true) || url.substringBefore('?').endsWith(".m3u8", true)
         if (!isHls && !mime.startsWith("audio/", true)) return null
-        if (!isHls && mime.lowercase() !in setOf("audio/webm", "audio/mp4", "audio/m4a", "audio/ogg", "audio/mpeg")) return null
+        val lowerMime = mime.lowercase()
+        if (!isHls && lowerMime !in setOf("audio/webm", "audio/mp4", "audio/m4a", "audio/mpeg")) return null
+        val rawCodec = if (isHls) "hls" else readString(this, "getCodecs")
+        if (!isHls && rawCodec?.contains("vorbis", ignoreCase = true) == true) return null
         if (!url.startsWith("https://", true)) return null
 
         val rawHeaders = (readValue(this, "getHeaders") as? Map<*, *>)
@@ -273,9 +353,9 @@ class InnerTubeXStreamExtractor @Inject constructor(
             .orEmpty()
         val clientName = readString(this, "getClientName").orEmpty()
         val profileId = readString(this, "getProfileId").orEmpty()
-        // Apple-family direct URLs (iOS, iPadOS, visionOS) need an Apple-attested
-        // GVS token we cannot supply: they stop with 403 about a minute in.
-        // Excluded up front in [resolve]; never accept one that slips through.
+        // iOS/iPadOS direct URLs need an Apple-attested GVS token we cannot
+        // supply (they stop with 403 about a minute in). VISIONOS plays the
+        // full file over bounded ranges, so only IOS/IPADOS/SABR stay excluded.
         if (APPLE_CLIENT_PREFIXES.any { clientName.startsWith(it, ignoreCase = true) }) return null
         val headers = rawHeaders.toMutableMap().apply {
             if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
@@ -288,12 +368,17 @@ class InnerTubeXStreamExtractor @Inject constructor(
             ?.let { readLong(it, "getDurationSeconds") }
             ?.times(1_000L)
         val profile = profileId.ifBlank { clientName.ifBlank { "INNERTUBEX" } }
+        val resolvedUserAgent = headers.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?.takeIf(String::isNotBlank)
+            ?: WEB_USER_AGENT
         return YouTubeAudioStream(
             videoId = videoId,
             url = url,
             itag = readInt(this, "getItag"),
             mimeType = mime.ifBlank { null },
-            codec = if (isHls) "hls" else readString(this, "getCodecs"),
+            codec = rawCodec,
             bitrate = readInt(this, "getBitrate") ?: 0,
             sampleRateHz = readInt(this, "getSampleRate"),
             durationMs = durationMs,
@@ -303,6 +388,7 @@ class InnerTubeXStreamExtractor @Inject constructor(
             authScope = authScope,
             requestHeaders = headers,
             expiresAtEpochMs = expiresAt ?: (System.currentTimeMillis() + UNKNOWN_STREAM_EXPIRY_TTL_MS),
+            userAgent = resolvedUserAgent,
             isDrc = isDrcAudioUrl(url),
         )
     }
@@ -351,7 +437,7 @@ class InnerTubeXStreamExtractor @Inject constructor(
             arrayOf(parser, cipher, innerTube),
             defaultMask = 120,
         )
-        return RuntimeStack(innerTube, extractor, parser, cipher)
+        return RuntimeStack(httpClient, innerTube, extractor, parser, cipher)
     }
 
     /**
@@ -477,7 +563,12 @@ class InnerTubeXStreamExtractor @Inject constructor(
         error("Ktor JVM HttpClient factory was not found")
     }
 
-    /** Use the same TLS implementation as the app's successful OkHttp API calls. */
+    /**
+     * Use the same TLS implementation as the app's successful OkHttp API calls. The disk
+     * cache keeps the versioned player script (~0.8 MB, max-age 1 year): InnerTubeX only
+     * caches it in memory, so every cold start re-downloaded it before the first song
+     * could play (61 s on a weak connection, measured).
+     */
     private fun createOkHttpClient(): Any {
         val engine = Class.forName("io.ktor.client.engine.okhttp.OkHttp")
             .getField("INSTANCE")
@@ -486,7 +577,18 @@ class InnerTubeXStreamExtractor @Inject constructor(
             it.name == "HttpClient" && it.parameterCount == 2 &&
                 it.parameterTypes[0].name == "io.ktor.client.engine.HttpClientEngineFactory"
         }
-        return factory.invoke(null, engine, { _: Any? -> Unit })!!
+        val okHttp = okhttp3.OkHttpClient.Builder()
+            .cache(okhttp3.Cache(java.io.File(context.cacheDir, "innertubex_http"), 16L * 1024 * 1024))
+            .build()
+        return factory.invoke(null, engine, { clientConfig: Any? ->
+            val configureEngine = clientConfig!!.javaClass.methods.first { it.name == "engine" && it.parameterCount == 1 }
+            configureEngine.invoke(clientConfig, { engineConfig: Any? ->
+                engineConfig!!.javaClass.getMethod("setPreconfigured", okhttp3.OkHttpClient::class.java)
+                    .invoke(engineConfig, okHttp)
+                Unit
+            })
+            Unit
+        })!!
     }
 
     /**
@@ -637,25 +739,58 @@ class InnerTubeXStreamExtractor @Inject constructor(
         return (runCatching { method.invoke(value) }.getOrNull() as? Number)?.toLong()
     }
 
+    /** A SABR stream InnerTubeX bootstrapped; [bootstrap] is its `SabrBootstrap`. */
+    class SabrTrack(val videoId: String, val bootstrap: Any, val durationMs: Long?, val contentLength: Long?)
+
+    /** One SABR media chunk, addressed by its byte offset in the original file. */
+    class SabrPiece(val data: ByteArray, val startByte: Long, val isInitialization: Boolean, val endMs: Long?)
+
     private data class RuntimeStack(
+        val httpClient: Any,
         val innerTube: Any,
         val extractor: Any,
         val parser: Any,
         val cipher: Any,
     )
 
-    private companion object {
+    internal companion object {
+        /**
+         * InnerTubeX's ContentHints for audio playback, built by reflection.
+         * withStreamCapabilities(allowHls, allowSabr, allowBoundedRange, allowProgressive,
+         * allowWebmVideo) as of 0.14.0; a changed arity returns null, which disables InnerTubeX.
+         * SABR is ON: YouTube serves web clients SABR-only (their direct URLs answer 403) and
+         * bot-checks the anonymous ones, so it is often the only transport left; SabrDataSource
+         * plays it. Bounded ranges are ON, as in
+         * Metrolist: ChunkedRangeDataSource fetches every googlevideo URL in <=512 KB ranges, which
+         * is exactly what the token-free ANDROID_VR clients need to play a whole song. Progressive
+         * is InnerTubeX's muxed last resort (IOS_PRODUCER); Apple clients are excluded anyway.
+         * The premium hint routes InnerTubeX to its authenticated clients that list itag 141/774.
+         */
+        internal fun innerTubeXContentHints(premium: Boolean): Any? {
+            val hints = Class.forName("com.metrolist.innertubex.extraction.ContentHints")
+                .getDeclaredConstructor().newInstance()
+            val withCapabilities = hints.javaClass.methods.firstOrNull {
+                it.name == "withStreamCapabilities" && it.parameterCount == 5
+            } ?: return null
+            val capabilityHints = withCapabilities.invoke(hints, true, true, true, false, true)
+            if (!premium) return capabilityHints
+            return capabilityHints.javaClass.methods.firstOrNull {
+                it.name == "withPremium" && it.parameterCount == 1
+            }?.invoke(capabilityHints, true)
+        }
+
         const val TAG = "InnerTubeXStreamExtractor"
+        val CODECS = Regex("""codecs="([^"]+)"""")
         const val UNKNOWN_STREAM_EXPIRY_TTL_MS = 5 * 60 * 1_000L
         /** Long enough to outlast the song it failed on: at 60 s a client that
          *  died a minute in was allowed straight back for the retry. */
         const val CLIENT_FAILURE_COOLDOWN_MS = 5 * 60_000L
-        /** InnerTubeX catalogue ids/client names of the Apple family; it matches either. */
+        /** InnerTubeX catalogue ids/client names of iOS/iPadOS/SABR clients to exclude. */
         val APPLE_CLIENTS = setOf(
-            "VISIONOS", "VISIONOS_0_1", "VISIONOS_SABR",
+            "VISIONOS_SABR",
             "IOS", "IOS_SABR", "IOS_MUSIC", "IPADOS",
         )
-        val APPLE_CLIENT_PREFIXES = listOf("IOS", "IPADOS", "VISIONOS")
+        val APPLE_CLIENT_PREFIXES = listOf("IOS", "IPADOS")
         const val PLAYER_CONFIG_PREFS = "innertubex_player_config"
         const val PLAYER_CONFIG_URL =
             "https://raw.githubusercontent.com/MetrolistGroup/faraday/master/registry/player_configs.json"

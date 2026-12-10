@@ -43,25 +43,10 @@
 -keep class * extends androidx.glance.appwidget.GlanceAppWidgetReceiver { *; }
 -keep class com.lastwave.app.widget.** { *; }
 
-# NewPipe's YouTube extractor loads service implementations and its
-# JavaScript deobfuscation engine dynamically.
--keep class org.schabi.newpipe.extractor.** { *; }
--dontwarn org.schabi.newpipe.extractor.**
+# HTML parsing used by Genius lyrics / sanitizer
 -keep class org.jsoup.** { *; }
 -dontwarn org.jsoup.**
 -dontwarn java.beans.**
-# NewPipe's JS engine (Rhino) resolves classes by name at runtime
-# (Context.getRegExpProxy() → org.mozilla.javascript.regexp.RegExpImpl,
-#  Context.createInterpreter, script compilation) and the jar bundles no
-# consumer R8 rules. Under shrinking the release path silently loses the
-# player-JS deobfuscation (the unminified rawRelease hides this). Keep the
-# whole engine plus ClassFileWriter, which is instantiated reflectively for
-# compiled scripts.
--keep class org.mozilla.javascript.** { *; }
--keep class org.mozilla.classfile.ClassFileWriter { *; }
--dontwarn org.mozilla.javascript.**
--dontwarn org.mozilla.classfile.**
--dontwarn javax.script.**
 
 # InnerTubeX is reached through the Kotlin-compatibility reflection boundary;
 # retain its public constructors/models and the selected Ktor engine in release
@@ -70,6 +55,8 @@
 -keep class io.ktor.client.HttpClientJvmKt { *; }
 -keep class io.ktor.client.HttpClientKt { *; }
 -keep class io.ktor.client.engine.cio.** { *; }
+-keep class io.ktor.client.engine.okhttp.** { *; }
+-keep class io.ktor.client.HttpClientConfig { *; }
 
 # Kyant Backdrop (AndroidLiquidGlass): AGSL RuntimeShader strings and
 # RenderEffect bridges are reached via Compose runtime — keep in release builds.
@@ -94,8 +81,16 @@
 -keepclassmembers class com.lastwave.app.data.podcast.** { *; }
 
 
+# Keep Media3 FFmpeg extension classes constructed directly or via reflection.
+-keep class androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer { *; }
+-keep class androidx.media3.decoder.ffmpeg.FfmpegLibrary { *; }
+
 # Shrink and optimize, but do not rename classes/members. LastWave is open
 # source, so renaming hides nothing, and the scrambled single-letter names
 # (a.b.c) are what Huorong's static TrojanDropper/Android.Agent heuristic
 # matched: the unobfuscated rawRelease build of the same code scans clean.
 -dontobfuscate
+
+# Keep Wear OS Data Layer listener and shared protocol models
+-keep class com.lastwave.core.sync.** { *; }
+-keep class * extends com.google.android.gms.wearable.WearableListenerService { <init>(...); }

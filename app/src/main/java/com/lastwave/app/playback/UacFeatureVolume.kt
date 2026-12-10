@@ -1,3 +1,23 @@
+/*
+ * Copyright (C) 2026 LastWave Authors (https://github.com/Clash-Projects/LastWave-Native)
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * This file is part of LastWave.
+ *
+ * LastWave is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, version 3 of the License.
+ *
+ * LastWave is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LastWave. If not, see <https://www.gnu.org/licenses/>.
+ */
+
 package com.lastwave.app.playback
 
 import android.hardware.usb.UsbDeviceConnection
@@ -53,6 +73,36 @@ class UacFeatureVolume(
         }
         Log.i(TAG, "No writable UAC Feature Unit volume control")
         return false
+    }
+
+    /**
+     * Best-effort unmute (including Master Channel 0 on DACs where Mute is on
+     * ch 0 while Volume is on ch 1/2) and unity-gain (0 dB) park for playback
+     * Feature Units when software scaling owns volume.
+     */
+    fun parkUnityAndUnmute() {
+        val (playbackFus, allFeatureUnits) = parseFeatureUnitTopology()
+        val targets = playbackFus.ifEmpty {
+            if (allFeatureUnits.size == 1) allFeatureUnits else emptyList()
+        }
+        for (id in targets) {
+            val found = CHANNELS_TO_TRY.filter { ch -> readVolume(id, ch) != null }
+            val maxPark = if (found.isNotEmpty()) {
+                queryVolumeRange(id, found.toIntArray()).second
+            } else {
+                DEFAULT_MAX_RAW
+            }
+            val volChannels = found.ifEmpty { CHANNELS_TO_TRY.toList() }
+            for (ch in volChannels) {
+                writeVolume(id, ch, maxPark)
+            }
+            val unmuted = writeMute(id, false)
+            Log.i(
+                TAG,
+                "parkUnityAndUnmute id=0x${id.toString(16)} iface=$controlInterfaceId " +
+                    "volCh=$volChannels maxRaw=$maxPark unmuted=$unmuted",
+            )
+        }
     }
 
     fun setNormalized(volume: Float): Boolean {
@@ -116,9 +166,10 @@ class UacFeatureVolume(
             if (subRes > 0 && subRes < bestRes) bestRes = subRes
         }
         if (overallMin >= overallMax) return null
+        val clampedMin = overallMin.coerceIn(-32767, -256)
         return Triple(
-            overallMin.coerceIn(-32767, -256),
-            overallMax.coerceIn(overallMin + 256, 0),
+            clampedMin,
+            overallMax.coerceIn(clampedMin + 256, 0),
             bestRes.coerceIn(1, 1024),
         )
     }
@@ -131,9 +182,10 @@ class UacFeatureVolume(
         val maxVal = readControlShort(unitId, channel, 0x83) ?: return null
         if (minVal >= maxVal) return null
         val resVal = readControlShort(unitId, channel, 0x84)?.takeIf { it > 0 } ?: DEFAULT_RES_RAW
+        val clampedMin = minVal.coerceIn(-32767, -256)
         return Triple(
-            minVal.coerceIn(-32767, -256),
-            maxVal.coerceIn(minVal + 256, 0),
+            clampedMin,
+            maxVal.coerceIn(clampedMin + 256, 0),
             resVal.coerceIn(1, 1024),
         )
     }
@@ -159,11 +211,13 @@ class UacFeatureVolume(
     private fun verifyChannelWritable(unitId: Int, channel: Int): Boolean {
         val original = readVolume(unitId, channel)
         val step = resRaw.coerceAtLeast(256)
-        val testCandidate = (maxRaw - 12 * step).coerceIn(minRaw, maxRaw - step)
+        val safeMax = maxRaw.coerceAtLeast(minRaw)
+        val upper = (safeMax - step).coerceAtLeast(minRaw)
+        val testCandidate = (safeMax - 12 * step).coerceIn(minRaw, upper)
         val test = if (original != null && kotlin.math.abs(original - testCandidate) >= step) {
             testCandidate
         } else {
-            (minRaw + 2 * step).coerceIn(minRaw, maxRaw)
+            (minRaw + 2 * step).coerceIn(minRaw, safeMax)
         }
         if (!writeVolume(unitId, channel, test)) return false
         runCatching { Thread.sleep(VERIFY_SLEEP_MS) }
@@ -253,7 +307,16 @@ class UacFeatureVolume(
         val data = byteArrayOf(if (mute) 1 else 0)
         val wIndex = (unitId shl 8) or controlInterfaceId
         var ok = false
-        val muteChannels = if (channels.contains(0)) intArrayOf(0) else channels
+        // Always include Master Channel 0: many DACs (e.g. CX31993) expose Mute
+        // only on ch 0 while Volume controls sit on discrete channels 1 & 2.
+        val muteChannels = buildList {
+            add(0)
+            channels.forEach { add(it) }
+            if (!mute) {
+                add(1)
+                add(2)
+            }
+        }.distinct()
         for (channel in muteChannels) {
             val wValue = MUTE_WVALUE or (channel and 0xFF)
             val ret = connection.controlTransfer(
@@ -267,28 +330,19 @@ class UacFeatureVolume(
             )
             if (ret >= 0) ok = true
         }
-        if (!mute) {
-            for (ch in intArrayOf(1, 2)) {
-                val wValue = MUTE_WVALUE or (ch and 0xFF)
-                connection.controlTransfer(
-                    0x21,
-                    0x01,
-                    wValue,
-                    wIndex,
-                    data,
-                    data.size,
-                    TIMEOUT_MS,
-                )
-            }
-        }
         return ok
     }
 
     private fun parseFeatureUnitIds(): List<Int> {
-        val raw = connection.rawDescriptors ?: return emptyList()
+        val (playbackFus, allFeatureUnits) = parseFeatureUnitTopology()
+        return (playbackFus + allFeatureUnits).distinct()
+    }
+
+    private fun parseFeatureUnitTopology(): Pair<List<Int>, List<Int>> {
+        val raw = connection.rawDescriptors ?: return Pair(emptyList(), emptyList())
         val allFeatureUnits = mutableListOf<Int>()
         val outputTerminals = mutableListOf<Pair<Int, Int>>() // Pair(terminalType, sourceId)
-        val unitSources = mutableMapOf<Int, Int>() // unitId -> sourceId
+        val unitSources = mutableMapOf<Int, List<Int>>() // unitId -> upstream unit/terminal IDs
 
         var i = 0
         var inAudioControl = false
@@ -305,10 +359,20 @@ class UacFeatureVolume(
                 val subtype = raw[i + 2].toInt() and 0xFF
                 val unitId = raw[i + 3].toInt() and 0xFF
                 when (subtype) {
+                    AC_HEADER_SUBTYPE, INPUT_TERMINAL_SUBTYPE -> Unit // no upstream audio unit
                     FEATURE_UNIT_SUBTYPE -> {
                         allFeatureUnits += unitId
                         if (length >= 5) {
-                            unitSources[unitId] = raw[i + 4].toInt() and 0xFF
+                            unitSources[unitId] = listOf(raw[i + 4].toInt() and 0xFF)
+                        }
+                    }
+                    MIXER_UNIT_SUBTYPE, SELECTOR_UNIT_SUBTYPE -> {
+                        if (length >= 5) {
+                            val nrPins = raw[i + 4].toInt() and 0xFF
+                            unitSources[unitId] = (0 until nrPins).mapNotNull { p ->
+                                val off = i + 5 + p
+                                if (off < i + length) raw[off].toInt() and 0xFF else null
+                            }
                         }
                     }
                     OUTPUT_TERMINAL_SUBTYPE -> {
@@ -320,7 +384,7 @@ class UacFeatureVolume(
                     }
                     else -> {
                         if (length >= 5) {
-                            unitSources[unitId] = raw[i + 4].toInt() and 0xFF
+                            unitSources[unitId] = listOf(raw[i + 4].toInt() and 0xFF)
                         }
                     }
                 }
@@ -332,27 +396,31 @@ class UacFeatureVolume(
         val playbackFus = mutableListOf<Int>()
         for ((termType, srcId) in outputTerminals) {
             if ((termType and 0xFF00) == 0x0300) {
-                var curr = srcId
+                val queue = ArrayDeque<Int>()
                 val visited = mutableSetOf<Int>()
-                while (curr in unitSources && visited.add(curr)) {
+                queue.addLast(srcId)
+                while (queue.isNotEmpty()) {
+                    val curr = queue.removeFirst()
+                    if (!visited.add(curr)) continue
                     if (curr in allFeatureUnits) {
                         playbackFus += curr
-                        break
+                        continue
                     }
-                    curr = unitSources[curr] ?: break
-                }
-                if (srcId in allFeatureUnits && srcId !in playbackFus) {
-                    playbackFus += srcId
+                    unitSources[curr]?.forEach { queue.addLast(it) }
                 }
             }
         }
 
-        return (playbackFus + allFeatureUnits).distinct()
+        return Pair(playbackFus.distinct(), allFeatureUnits.distinct())
     }
 
     companion object {
         const val TAG = "UacFeatureVolume"
+        const val AC_HEADER_SUBTYPE = 0x01
+        const val INPUT_TERMINAL_SUBTYPE = 0x02
         const val OUTPUT_TERMINAL_SUBTYPE = 0x03
+        const val MIXER_UNIT_SUBTYPE = 0x04
+        const val SELECTOR_UNIT_SUBTYPE = 0x05
         const val FEATURE_UNIT_SUBTYPE = 0x06
         const val VOLUME_WVALUE = 0x0200
         const val MUTE_WVALUE = 0x0100

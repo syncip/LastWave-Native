@@ -25,6 +25,7 @@ import kotlinx.serialization.json.contentOrNull
  * port of normaliseTracks()'s extra fields in app.js.
  */
 @Immutable
+@kotlinx.serialization.Serializable
 data class GeneratedTrack(
     val name: String,
     val artist: String,
@@ -39,6 +40,7 @@ data class GeneratedTrack(
     val albumArtist: String? = null,
     val durationMs: Long? = null,
     val lrcUri: String? = null,
+    val sourceRank: Int? = null,
 ) {
     /**
      * Normalized identity: trimmed, inner whitespace collapsed, lowercased.
@@ -432,6 +434,7 @@ object GenerateJson {
                     playcount = obj.stringOrNull("playcount")?.toLongOrNull(),
                     match = obj.stringOrNull("match")?.toDoubleOrNull(),
                     album = obj.albumName(),
+                    sourceRank = (obj["@attr"] as? JsonObject)?.stringOrNull("rank")?.toIntOrNull()?.takeIf { it > 0 },
                 )
             }
 
