@@ -134,6 +134,7 @@ class SettingsViewModel @Inject constructor(
     private val spotifyPreferences: com.lastwave.app.data.spotify.SpotifyPreferences,
     private val tidalAccount: com.lastwave.app.data.tidal.TidalAccount,
     private val autoMixPreferences: com.lastwave.app.playback.automix.api.AutoMixPreferences,
+    private val playbackSourceStats: com.lastwave.app.data.repository.PlaybackSourceStats,
     @dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context,
 ) : ViewModel() {
 
@@ -316,6 +317,9 @@ class SettingsViewModel @Inject constructor(
     }
 
     val theme: StateFlow<ThemeUiState> = themeRepository.uiState
+
+    /** Feeds the month forecast in the quality sheets; fresh sample so today's traffic counts. */
+    val playbackStats = playbackSourceStats.also { it.sampleTraffic() }.snapshot
 
     val misc: StateFlow<MiscSettings> = settingsPreferences.settings
         .withSettingsFallback("misc preferences", MiscSettings())
@@ -610,7 +614,8 @@ class SettingsViewModel @Inject constructor(
     fun setLegacyTrackMenu(enabled: Boolean) = launchSettingsAction("update classic song menu") { settingsPreferences.setLegacyTrackMenu(enabled) }
     fun setMenuBlur(enabled: Boolean) = launchSettingsAction("update menu blur") { settingsPreferences.setMenuBlur(enabled) }
     fun setPreferLosslessStreaming(enabled: Boolean) = launchSettingsAction("update streaming preference") { settingsPreferences.setPreferLosslessStreaming(enabled) }
-    fun setHiResStart(mode: com.lastwave.app.data.local.HiResStart) = launchSettingsAction("update hi-res start") { settingsPreferences.setHiResStart(mode) }
+    fun setPlaybackSources(sources: List<com.lastwave.app.data.local.PlaybackSource>) =
+        launchSettingsAction("update playback sources") { settingsPreferences.setPlaybackSources(sources) }
     fun setWifiStreamingQuality(quality: Int) = launchSettingsAction("update Wi-Fi streaming quality") { settingsPreferences.setWifiStreamingQuality(quality) }
     fun setCellularStreamingQuality(quality: Int) = launchSettingsAction("update cellular streaming quality") { settingsPreferences.setCellularStreamingQuality(quality) }
     fun setDownloadQuality(quality: Int) = launchSettingsAction("update download quality") { settingsPreferences.setDownloadQuality(quality) }

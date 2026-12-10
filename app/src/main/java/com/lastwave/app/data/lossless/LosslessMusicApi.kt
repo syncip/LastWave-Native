@@ -755,12 +755,14 @@ class LosslessMusicApi @Inject constructor(
         }
     }
 
-    suspend fun getAllEnabledCredentials(): List<BackendCredentials> =
-        listOfNotNull(
-            BackendCredentials(baseUrl = TidalSource.BASE_URL, apiKey = "tidal").takeIf { tidalAccount.isLoggedIn },
-        ) + settingsPreferences.settings.first().enabledHttpAddons.map {
+    suspend fun getAllEnabledCredentials(): List<BackendCredentials> {
+        val settings = settingsPreferences.settings.first()
+        return listOfNotNull(
+            BackendCredentials(baseUrl = TidalSource.BASE_URL, apiKey = "tidal").takeIf { tidalAccount.isLoggedIn && settings.tidalEnabled },
+        ) + settings.enabledHttpAddons.map {
             BackendCredentials(baseUrl = AddonClient.normalizeBase(it.url), apiKey = "addon", isAddon = true)
         }
+    }
 
     /** The user's TIDAL account answers [TidalSource.BASE_URL]; every other base is an HTTP addon. */
     private fun sourceFor(baseUrl: String): LosslessSource =

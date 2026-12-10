@@ -383,6 +383,18 @@ enum class SettingsTab(
     ),
 }
 
+/** Data estimate under a quality tier; quieter than its subtitle. */
+@Composable
+private fun TrafficEstimate(lines: List<String>, selected: Boolean) {
+    if (lines.isEmpty()) return
+    Text(
+        lines.joinToString(" • "),
+        style = MaterialTheme.typography.labelSmall,
+        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outline,
+        modifier = Modifier.padding(top = 2.dp),
+    )
+}
+
 private fun streamingQualityLabel(quality: Int): String = when (quality) {
     CELLULAR_QUALITY_AUTO -> "Auto"
     28 -> "Dolby Atmos"
@@ -418,6 +430,7 @@ fun SettingsScreen(
     val avatarUrl by viewModel.avatarUrl.collectAsStateWithLifecycle()
     val theme by viewModel.theme.collectAsStateWithLifecycle()
     val misc by viewModel.misc.collectAsStateWithLifecycle()
+    val playbackStats by viewModel.playbackStats.collectAsStateWithLifecycle()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val downloadCount by viewModel.downloadCount.collectAsStateWithLifecycle()
     val downloadTotalBytes by viewModel.downloadTotalBytes.collectAsStateWithLifecycle()
@@ -470,7 +483,6 @@ fun SettingsScreen(
     var showQualityDialog by remember { mutableStateOf(false) }
     var editingCellularQuality by remember { mutableStateOf(false) }
     var showDownloadQualityDialog by remember { mutableStateOf(false) }
-    var showHiResStartDialog by remember { mutableStateOf(false) }
     var showEqSheet by remember { mutableStateOf(false) }
     var showAutoEq by remember { mutableStateOf(false) }
     var showSeekbarStyleDialog by remember { mutableStateOf(false) }
@@ -844,6 +856,7 @@ fun SettingsScreen(
 
                     SettingsTab.SOURCES -> {
                         item { TidalAccountSection() }
+                        item { PlaybackSourcesSection(misc.playbackSources, viewModel::setPlaybackSources) }
 
                         item {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -879,18 +892,6 @@ fun SettingsScreen(
                                 },
                                 position = position,
                                 isHighlighted = (highlightedSettingId == "audio.cellular_streaming_quality"),
-                            )
-                        }
-                        add { position ->
-                            SettingsActionCard(
-                                icon = Icons.Rounded.HighQuality,
-                                iconContainer = MaterialTheme.colorScheme.secondaryContainer,
-                                iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                title = "Playback start",
-                                subtitle = misc.hiResStart.title,
-                                onClick = { showHiResStartDialog = true },
-                                position = position,
-                                isHighlighted = (highlightedSettingId == "audio.auto_upgrade_hi_res"),
                             )
                         }
                                 }
@@ -3212,6 +3213,13 @@ fun SettingsScreen(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    TrafficEstimate(
+                                        listOfNotNull(
+                                            QualityTraffic.perHour(context, qualityId),
+                                            QualityTraffic.perMonth(context, qualityId, playbackStats),
+                                        ),
+                                        isSelected,
+                                    )
                                 }
 
                                 if (isSelected) {
@@ -3238,30 +3246,6 @@ fun SettingsScreen(
         }
     }
 
-    if (showHiResStartDialog) {
-        AlertDialog(
-            onDismissRequest = { showHiResStartDialog = false },
-            title = { Text("Playback start") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    com.lastwave.app.data.local.HiResStart.entries.forEach { mode ->
-                        SettingsRadioOption(
-                            label = mode.title,
-                            subtitle = mode.subtitle,
-                            selected = misc.hiResStart == mode,
-                            onClick = {
-                                viewModel.setHiResStart(mode)
-                                showHiResStartDialog = false
-                            },
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showHiResStartDialog = false }) { Text(stringResource(R.string.common_done)) }
-            },
-        )
-    }
 
     if (showDownloadQualityDialog) {
         val downloadTiers = listOf(
@@ -3388,6 +3372,12 @@ fun SettingsScreen(
                                         subtitle,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    TrafficEstimate(
+                                        listOfNotNull(
+                                            QualityTraffic.perSong(context, qualityId),
+                                        ),
+                                        isSelected,
                                     )
                                 }
 

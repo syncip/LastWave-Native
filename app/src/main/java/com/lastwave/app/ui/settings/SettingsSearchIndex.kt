@@ -157,8 +157,8 @@ object SettingsSearchIndex {
             add(
                 SettingsEntry(
                     id = "audio.auto_upgrade_hi_res",
-                    title = "Playback start",
-                    subtitle = "Fast start, best quality first, or never upgrade",
+                    title = "Playback sources",
+                    subtitle = "YouTube Music and TIDAL: on/off and order",
                     keywords = listOf(
                         "auto upgrade", "hi-res", "hires", "lossless", "flac", "opus",
                         "upgrade", "streaming", "quality", "background upgrade", "start", "direct", "best quality"

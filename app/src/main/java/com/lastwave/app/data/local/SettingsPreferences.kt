@@ -155,15 +155,27 @@ enum class NowPlayingMonetMode(val id: String, val title: String, val subtitle: 
     }
 }
 
-/** How a track reaches the selected streaming quality. Downgrades are always seamless. */
-enum class HiResStart(val id: String, val title: String, val subtitle: String) {
-    FAST("fast", "Fast start", "Start on Opus, then switch to your quality when ready"),
-    DIRECT("direct", "Best quality first", "Wait up to 8 s for your quality, then Opus"),
-    NEVER("never", "Never upgrade", "Keep the stream a song starts with");
+enum class PlaybackSourceKind(val id: String) { TIDAL("tidal"), YOUTUBE("youtube") }
 
+/** One entry of the ordered source list in Settings -> Sources. */
+data class PlaybackSource(val kind: PlaybackSourceKind, val enabled: Boolean = true) {
     companion object {
-        fun fromId(id: String?, legacyAutoUpgrade: Boolean?): HiResStart =
-            entries.firstOrNull { it.id == id } ?: if (legacyAutoUpgrade == false) NEVER else DIRECT
+        /** "tidal:1,youtube:0"; unknown kinds are dropped, missing ones appended, enabled. */
+        fun parse(raw: String?, youtubeFirst: Boolean): List<PlaybackSource> {
+            val stored = raw.orEmpty().split(',').mapNotNull { part ->
+                val kind = PlaybackSourceKind.entries.firstOrNull { it.id == part.substringBefore(':') }
+                kind?.let { PlaybackSource(it, part.substringAfter(':', "1") != "0") }
+            }.distinctBy { it.kind }
+            val defaults = if (youtubeFirst) {
+                listOf(PlaybackSourceKind.YOUTUBE, PlaybackSourceKind.TIDAL)
+            } else {
+                listOf(PlaybackSourceKind.TIDAL, PlaybackSourceKind.YOUTUBE)
+            }
+            return stored + defaults.filter { kind -> stored.none { it.kind == kind } }.map { PlaybackSource(it) }
+        }
+
+        fun format(sources: List<PlaybackSource>): String =
+            sources.joinToString(",") { "${it.kind.id}:${if (it.enabled) 1 else 0}" }
     }
 }
 
@@ -212,7 +224,7 @@ data class MiscSettings(
     /** When true, the player attempts to resolve and stream lossless / Hi-Res audio
      *  directly from lossless CDN when a high-confidence match exists. Falls back to YouTube Music. */
     val preferLosslessStreaming: Boolean = true,
-    val hiResStart: HiResStart = HiResStart.DIRECT,
+    val playbackSources: List<PlaybackSource> = PlaybackSource.parse(null, youtubeFirst = false),
     /** When true, the player also queries installed provider modules in
      *  parallel with the addon; a module hit plays instantly on miss. */
     val preferProviderModules: Boolean = true,
@@ -371,6 +383,16 @@ data class MiscSettings(
 ) {
     val enabledHttpAddons: List<HttpAddonConfig>
         get() = httpAddons.filter { it.enabled && it.url.isNotBlank() }
+
+    val youtubeEnabled: Boolean
+        get() = playbackSources.any { it.kind == PlaybackSourceKind.YOUTUBE && it.enabled }
+
+    /** YouTube above every enabled lossless source: songs start on it and upgrade once lossless is ready. */
+    val youtubeFirst: Boolean
+        get() = playbackSources.firstOrNull { it.enabled }?.kind == PlaybackSourceKind.YOUTUBE
+
+    val tidalEnabled: Boolean
+        get() = playbackSources.any { it.kind == PlaybackSourceKind.TIDAL && it.enabled }
 }
 
 val MiscSettings.musicHapticsConfig: MusicHapticsConfig
@@ -516,7 +538,9 @@ class SettingsPreferences @Inject constructor(
         val PREFER_LOSSLESS_STREAMING = booleanPreferencesKey("lw_prefer_lossless_streaming")
         /** Legacy on/off toggle; read once to seed [HI_RES_START]. */
         val AUTO_UPGRADE_HI_RES = booleanPreferencesKey("lw_auto_upgrade_hi_res")
+        /** Legacy "playback start"; "fast" seeds YouTube first in [PLAYBACK_SOURCES]. */
         val HI_RES_START = stringPreferencesKey("lw_hi_res_start")
+        val PLAYBACK_SOURCES = stringPreferencesKey("lw_playback_sources")
         val PREFER_PROVIDER_MODULES = booleanPreferencesKey("lw_prefer_provider_modules")
         val LOSSLESS_QUALITY = intPreferencesKey("lw_lossless_quality")
         val WIFI_STREAMING_QUALITY = intPreferencesKey("lw_wifi_streaming_quality")
@@ -635,7 +659,10 @@ class SettingsPreferences @Inject constructor(
                 collapsingNavBar = p.readSafely(Keys.COLLAPSING_NAV_BAR) ?: true,
                 pinnedFriends = p.readSafely(Keys.PINNED_FRIENDS) ?: emptySet(),
                 preferLosslessStreaming = p.readSafely(Keys.PREFER_LOSSLESS_STREAMING) ?: true,
-                hiResStart = HiResStart.fromId(p.readSafely(Keys.HI_RES_START), p.readSafely(Keys.AUTO_UPGRADE_HI_RES)),
+                playbackSources = PlaybackSource.parse(
+                    p.readSafely(Keys.PLAYBACK_SOURCES),
+                    youtubeFirst = p.readSafely(Keys.HI_RES_START) == "fast",
+                ),
                 preferProviderModules = p.readSafely(Keys.PREFER_PROVIDER_MODULES) ?: true,
                 wifiStreamingQuality = p.readSafely(Keys.WIFI_STREAMING_QUALITY)
                     ?.let(::normalizeStreamingQuality)
@@ -986,8 +1013,8 @@ class SettingsPreferences @Inject constructor(
         }
     }
 
-    suspend fun setHiResStart(mode: HiResStart) {
-        dataStore.edit { it[Keys.HI_RES_START] = mode.id }
+    suspend fun setPlaybackSources(sources: List<PlaybackSource>) {
+        dataStore.edit { it[Keys.PLAYBACK_SOURCES] = PlaybackSource.format(sources) }
     }
 
     suspend fun setPreferProviderModules(enabled: Boolean) {

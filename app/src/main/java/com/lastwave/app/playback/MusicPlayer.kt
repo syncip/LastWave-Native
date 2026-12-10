@@ -77,7 +77,6 @@ import com.lastwave.app.data.discover.DiscoverRepository
 import com.lastwave.app.data.generate.GeneratedTrack
 import com.lastwave.app.data.generate.youtubeVideoIdOrNull
 import com.lastwave.app.data.local.MiscSettings
-import com.lastwave.app.data.local.HiResStart
 import com.lastwave.app.data.local.CacheStoragePolicy
 import com.lastwave.app.data.local.AdaptiveCacheEvictor
 import com.lastwave.app.data.local.EqualizerPreferences
@@ -2594,7 +2593,8 @@ class MusicPlayer @Inject constructor(
             settingsPreferences.settings.collect { settings ->
                 val previousPlaybackSettings = latestPlaybackSettings
                 latestPlaybackSettings = settings
-                if (previousPlaybackSettings.hiResStart == HiResStart.FAST && settings.hiResStart != HiResStart.FAST) {
+                // A source switched off or moved must not keep feeding a pending upgrade.
+                if (previousPlaybackSettings.playbackSources != settings.playbackSources) {
                     cancelActiveUpgrade()
                 }
                 musicHapticsController.updateConfig(settings.musicHapticsConfig)
@@ -4644,7 +4644,7 @@ class MusicPlayer @Inject constructor(
                 }
             }
 
-            val direct = misc.hiResStart == HiResStart.DIRECT
+            val direct = !misc.youtubeFirst
             val providerJob = if (wantProvider) launch {
                 val candidate = withTimeoutOrNull(LOSSLESS_BACKGROUND_BUDGET_MS) {
                     runCatching {
@@ -6619,7 +6619,7 @@ class MusicPlayer @Inject constructor(
         // alongside from 0:00: 5 s, or 8 s if by then the addon has found the
         // song and is still fetching its stream. An addon that answers
         // nothing (none enabled, no match) hands over to YouTube at once.
-        val startDirect = miscSnapshot.hiResStart == HiResStart.DIRECT
+        val startDirect = !miscSnapshot.youtubeFirst
         val startedAtMs = SystemClock.elapsedRealtime()
         suspend fun awaitProviderUntil(deadlineMs: Long): ResolvedStream? =
             withTimeoutOrNull((deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L)) { provider?.await() }
@@ -6646,7 +6646,7 @@ class MusicPlayer @Inject constructor(
         val fallbackScope = if (canPromote) applicationScope else this
         val fallback = fallbackScope.async(Dispatchers.IO) {
             try {
-                val cached = prepared?.takeIf { it.youtubeCandidate != null }
+                val cached = prepared?.takeIf { it.youtubeCandidate != null && miscSnapshot.youtubeEnabled }
                 val stream = if (cached != null && vpnYoutubeLoginRequiredExceptionOrNull() == null) {
                     cached
                 } else {
@@ -7167,6 +7167,10 @@ class MusicPlayer @Inject constructor(
         requestedQuality: Int = selectedStreamingQuality(latestPlaybackSettings),
     ): ResolvedStream {
         vpnYoutubeLoginRequiredExceptionOrNull()?.let { throw it }
+        // Every YouTube audio path (start, fallback, preload, upgrade) comes through here.
+        if (!latestPlaybackSettings.youtubeEnabled) {
+            throw java.io.IOException("YouTube Music is switched off in Settings > Sources and no other source has this song")
+        }
         val directId = videoId?.takeIf { it.isNotBlank() } ?: track.videoId?.takeIf { it.isNotBlank() }
         if (directId != null) {
             val identity = TrackIdentity(
@@ -7585,13 +7589,6 @@ class MusicPlayer @Inject constructor(
         val misc = latestPlaybackSettings
         val requestedQuality = requestedQualityOverride ?: selectedStreamingQuality(misc)
         val explicitlyChanging = requestedQualityOverride != null
-        // Only "Fast start" upgrades to lossless mid-song: "Best quality first"
-        // already gave lossless its chance at 0:00, "Never upgrade" never does.
-        // Both still let a 96k stream recover to 320k, and a downgrade through.
-        if (misc.hiResStart != HiResStart.FAST &&
-            requestedQuality >= LosslessMusicApi.QUALITY_CD_LOSSLESS &&
-            streamQualityTier(currentStream) < requestedQuality
-        ) return false
         val aboveLimit = !isStreamAllowedForQuality(currentStream, requestedQuality, misc)
         val wantLossless = misc.preferLosslessStreaming && requestedQuality != LosslessMusicApi.QUALITY_YOUTUBE
         if (expectedMediaId == activeUpgradeMediaId && requestedQuality == activeUpgradeTargetQuality &&
