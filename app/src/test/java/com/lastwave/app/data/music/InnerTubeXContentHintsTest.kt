@@ -14,12 +14,12 @@ class InnerTubeXContentHintsTest {
         hints.javaClass.getMethod("get$name").invoke(hints) as Boolean
 
     @Test
-    fun `audio hints reach the real InnerTubeX with SABR off and bounded ranges on`() {
+    fun `audio hints reach the real InnerTubeX with SABR and bounded ranges on`() {
         val hints = InnerTubeXStreamExtractor.innerTubeXContentHints(premium = false)
         assertNotNull("withStreamCapabilities arity changed; InnerTubeX would be disabled", hints)
         assertEquals("com.metrolist.innertubex.extraction.ContentHints", hints!!.javaClass.name)
         assertEquals(true, flag(hints, "AllowHls"))
-        assertEquals(false, flag(hints, "AllowSabr"))
+        assertEquals(true, flag(hints, "AllowSabr"))
         assertEquals(true, flag(hints, "AllowBoundedRange"))
         assertEquals(false, flag(hints, "AllowProgressive"))
         assertEquals(false, flag(hints, "Premium"))
@@ -29,6 +29,6 @@ class InnerTubeXContentHintsTest {
     fun `premium hints keep the stream capabilities`() {
         val hints = InnerTubeXStreamExtractor.innerTubeXContentHints(premium = true)!!
         assertEquals(true, flag(hints, "Premium"))
-        assertEquals(false, flag(hints, "AllowSabr"))
+        assertEquals(true, flag(hints, "AllowSabr"))
     }
 }
