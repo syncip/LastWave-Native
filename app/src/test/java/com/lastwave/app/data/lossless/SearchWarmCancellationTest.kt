@@ -12,7 +12,6 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -40,9 +39,11 @@ class SearchWarmCancellationTest {
         val http = OkHttpClient()
         try {
             val settings = mockk<SettingsPreferences>()
-            val addons = listOf(HttpAddonConfig(url = "${server.url}/a/test-token", enabled = true))
-            every { settings.httpAddons } returns MutableStateFlow(addons)
-            every { settings.settings } returns flowOf(MiscSettings(httpAddons = addons))
+            every { settings.settings } returns flowOf(
+                MiscSettings(
+                    httpAddons = listOf(HttpAddonConfig(url = "${server.url}/a/test-token", enabled = true)),
+                ),
+            )
             val native = mockk<NativeSecrets>()
             every { native.signAddonRequest(any(), any()) } returns null
             val tidal = mockk<TidalAccount>()
