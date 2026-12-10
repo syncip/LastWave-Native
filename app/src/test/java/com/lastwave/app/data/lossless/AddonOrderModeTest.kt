@@ -51,7 +51,7 @@ class AddonOrderModeTest {
             every { settings.addonRace } returns MutableStateFlow(race)
             val native = mockk<NativeSecrets>()
             every { native.signAddonRequest(any(), any()) } returns null
-            val api = LosslessMusicApi(http, mockk<ModuleManager>(), native, settings, mockk<HybridMediaServer>(relaxUnitFun = true))
+            val api = LosslessMusicApi(http, mockk<ModuleManager>(), native, settings, mockk<HybridMediaServer>(relaxUnitFun = true), mockk<com.lastwave.app.data.tidal.TidalAccount>(relaxed = true), mockk<com.lastwave.app.data.tidal.TidalSource>())
             api.resolveStream("Test song", "Test artist", preferredQuality = LosslessMusicApi.QUALITY_CD_LOSSLESS, timeoutMs = 5_000)
             secondAsked.get() to firstAnswered.get()
         } finally {

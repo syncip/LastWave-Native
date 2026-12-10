@@ -167,6 +167,7 @@ class SettingsClearAllDataTest {
             tidalAccount = io.mockk.mockk(relaxed = true) {
                 io.mockk.every { session } returns kotlinx.coroutines.flow.MutableStateFlow(null)
             },
+            playbackSourceStats = mockk(relaxed = true),
             autoMixPreferences = autoMixPreferences,
             context = RuntimeEnvironment.getApplication(),
         )

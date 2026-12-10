@@ -1543,7 +1543,7 @@ class LosslessMusicApi @Inject constructor(
 
 
     private suspend fun fetchCandidateStream(
-        addonClient: AddonClient,
+        addonClient: LosslessSource,
         trackId: String,
         quality: String,
         wantAtmos: Boolean,

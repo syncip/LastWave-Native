@@ -33,6 +33,8 @@ class AddonLanguageMismatchTest {
             nativeSecrets = native,
             settingsPreferences = settings,
             hybridServer = mockk<HybridMediaServer>(relaxUnitFun = true),
+            tidalAccount = mockk(relaxed = true),
+            tidalSource = mockk(),
         )
     }
 

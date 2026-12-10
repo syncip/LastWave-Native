@@ -284,7 +284,7 @@ class LosslessDownloadReliabilityTest {
         every { settings.addonRace } returns MutableStateFlow(false)
         val native = mockk<NativeSecrets>()
         every { native.signAddonRequest(any(), any()) } returns null
-        return LosslessMusicApi(http, mockk<ModuleManager>(), native, settings, mockk<HybridMediaServer>(relaxUnitFun = true))
+        return LosslessMusicApi(http, mockk<ModuleManager>(), native, settings, mockk<HybridMediaServer>(relaxUnitFun = true), mockk<com.lastwave.app.data.tidal.TidalAccount>(relaxed = true), mockk<com.lastwave.app.data.tidal.TidalSource>())
     }
 
     private fun jsonResponse(req: Request, code: Int, body: String): Response =

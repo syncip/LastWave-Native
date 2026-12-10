@@ -127,6 +127,7 @@ class HomeExtraStatsTest {
         extraScrobblerPreferences = accounts,
         extraStatsRepository = extraStats,
         extraScrobblers = extras,
+        playbackSourceStats = mockk(relaxed = true),
     ).also { store.put("home", it) }
 
     private suspend fun HomeViewModel.awaitState(predicate: (HomeUiState) -> Boolean): HomeUiState =
