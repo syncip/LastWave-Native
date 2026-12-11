@@ -58,6 +58,10 @@ class RecommendationRepository @Inject constructor(
             .orEmpty()
     }
 
+    /** TIDAL track radio for a seed YouTube Music radio has nothing for; empty when TIDAL isn't connected. */
+    suspend fun tidalBackupFor(title: String, artist: String, limit: Int, durationSeconds: Int?): List<YouTubeMusicTrack> =
+        if (tidalAccount.isLoggedIn) externalTracks(RecommendationSource.TIDAL, title, artist, durationSeconds, limit) else emptyList()
+
     /** True when recommendations are seeded by a connected Spotify or TIDAL account instead of YouTube Music. */
     suspend fun usesExternalSeeds(): Boolean = activeExternalSource() != null
 

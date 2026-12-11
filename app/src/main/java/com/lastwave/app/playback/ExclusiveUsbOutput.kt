@@ -132,10 +132,16 @@ class ExclusiveUsbOutput @Inject constructor(
         appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val volumePrefs =
         appContext.getSharedPreferences("lastwave_exclusive_usb", Context.MODE_PRIVATE)
+    @Volatile private var cachedMaxVolume = -1
+    @Volatile private var lastKnownStreamGain: Float = 1f
+    @Volatile private var lastStreamGainReadMs = 0L
+    private val streamGainRefreshQueued = java.util.concurrent.atomic.AtomicBoolean(false)
 
     init {
         clearBlockedDevices()
         lastNonMaxListeningGain = volumePrefs.getFloat(KEY_LAST_NON_MAX_GAIN, Float.NaN)
+        // Warm cached AudioManager volume/max off the main thread so DAC routing calls never stall UI.
+        refreshStreamMusicGainAsync()
     }
 
     private val volumeReceiver = object : BroadcastReceiver() {
@@ -289,9 +295,10 @@ class ExclusiveUsbOutput @Inject constructor(
 
     fun lastHardwareRateHz(): Int = lastHardwareRate
 
-    fun supportedHardwareRatesHz(): List<Int> = usbAudio.querySupportedSampleRates()
+    fun supportedHardwareRatesHz(): List<Int> = cachedHwRatesHz
 
     @Volatile private var platformRatesHz: List<Int> = emptyList()
+    @Volatile private var cachedHwRatesHz: List<Int> = emptyList()
 
     /** Platform-reported USB DAC rates (`AudioDeviceInfo.sampleRates`), used when descriptor queries are empty. */
     fun setPlatformSupportedRatesHz(rates: List<Int>) {
@@ -650,14 +657,16 @@ class ExclusiveUsbOutput @Inject constructor(
 
         stopStreamLocked()
         usbAudio.closeDevice()
+        cachedHwRatesHz = emptyList()
         connection = null
         currentDeviceKey = deviceKey
         val info = usbAudio.openDevice(usbDevice)
             ?: return failLocked("openDevice failed" + (usbAudio.lastOpenError?.let { ": $it" } ?: ""))
         val hwRates = if (isDsd) {
+            cachedHwRatesHz = emptyList()
             usbAudio.queryRawSupportedSampleRates()
         } else {
-            usbAudio.querySupportedSampleRates()
+            usbAudio.querySupportedSampleRates().also { cachedHwRatesHz = it }
         }
         val knownRates = hwRates.ifEmpty { platformRatesHz }
 
@@ -1076,19 +1085,35 @@ class ExclusiveUsbOutput @Inject constructor(
         volumeReceiverRegistered = false
     }
 
-    @Volatile private var cachedMaxVolume = -1
-    @Volatile private var lastKnownStreamGain: Float = 1f
-    @Volatile private var lastStreamGainReadMs = 0L
+    private fun refreshStreamMusicGainAsync() {
+        if (!streamGainRefreshQueued.compareAndSet(false, true)) return
+        lifecycleExecutor.execute {
+            try {
+                syncListeningGain()
+            } finally {
+                streamGainRefreshQueued.set(false)
+            }
+        }
+    }
 
     private fun readStreamMusicGain(explicitVol: Int? = null): Float? {
         val manager = audioManager ?: return null
-        val max = if (cachedMaxVolume > 0) cachedMaxVolume else {
+        val onMainThread = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+        val max = if (cachedMaxVolume > 0) cachedMaxVolume else if (onMainThread) {
+            refreshStreamMusicGainAsync()
+            return null
+        } else {
             runCatching { manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(0).also {
                 if (it > 0) cachedMaxVolume = it
             }
         }
         if (max <= 0) return null
         val now = SystemClock.elapsedRealtime()
+        if (explicitVol == null && onMainThread) {
+            val stale = lastStreamGainReadMs == 0L || now - lastStreamGainReadMs >= 1500L
+            if (stale) refreshStreamMusicGainAsync()
+            return if (lastStreamGainReadMs > 0L) lastKnownStreamGain else null
+        }
         val vol = explicitVol ?: if (now - lastStreamGainReadMs < 1500L) {
             // Round, not truncate: 0.95999f * 25 must stay step 24, not drift to 23.
             kotlin.math.round(lastKnownStreamGain * max).toInt()
@@ -1273,6 +1298,7 @@ class ExclusiveUsbOutput @Inject constructor(
         // The writer thread is now guaranteed dead, so releasing native state is
         // safe. Releasing it while the writer was still alive was a use-after-free.
         running?.release(usbAudio::closeDevice)
+        if (running != null) cachedHwRatesHz = emptyList()
         stream = null
         isDsdStream = false
         synchronized(stateLock) {
@@ -1285,6 +1311,7 @@ class ExclusiveUsbOutput @Inject constructor(
         if (closeDevice) {
             runCatching { featureVolume?.setNormalized(1.0f) }
             runCatching { usbAudio.closeDevice() }
+            cachedHwRatesHz = emptyList()
             connection = null
         }
         synchronized(stateLock) {
