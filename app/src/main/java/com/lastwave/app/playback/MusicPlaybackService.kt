@@ -28,7 +28,9 @@ import androidx.annotation.OptIn
 import androidx.compose.ui.graphics.toArgb
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.drawable.toBitmap
+import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
 import androidx.media3.session.MediaNotification
@@ -37,6 +39,8 @@ import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import com.lastwave.app.MainShellActivity
 import com.lastwave.app.playback.auto.AndroidAutoBrowseLibrary
 import com.lastwave.app.playback.auto.AndroidAutoBrowser
@@ -223,10 +227,14 @@ class MusicPlaybackService : MediaLibraryService() {
             ?: (320 * resources.displayMetrics.density).toInt()
     }
     internal var notificationSignature = ""
+    internal var cachedOpenAppPendingIntent: PendingIntent? = null
+    internal val cachedServiceActions = java.util.concurrent.ConcurrentHashMap<String, PendingIntent>()
+    internal val cachedGlassBackgrounds = HashMap<String, Bitmap>()
     internal var widgetSignature = ""
     internal var waveWidgetSignature = ""
     internal val carPrefs by lazy { getSharedPreferences("android_auto", MODE_PRIVATE) }
-    internal var carLyricsOn = false
+    @Volatile internal var carLyricsOn = false
+    @Volatile internal var carLyricsToggled = false
     // Android Auto no longer switches the phone to car mode, so ask it directly.
     @Volatile internal var carConnected = false
     private val carConnection by lazy { androidx.car.app.connection.CarConnection(this) }
@@ -242,6 +250,8 @@ class MusicPlaybackService : MediaLibraryService() {
     internal var sessionQueueSignature = ""
     internal var carBrowseQueueSignature = ""
     @Volatile internal var isPlaybackForeground = false
+    @Volatile internal var isServiceDestroyed = false
+    internal val notificationOwnerId = nextNotificationOwnerId()
     internal var artworkRequestKey = ""
     internal var notificationPalette = NotificationPalette.default()
     internal var wavePlaylistShortcuts: List<WavePlaylistShortcut> = emptyList()
@@ -285,6 +295,7 @@ class MusicPlaybackService : MediaLibraryService() {
         runCatching {
             val player = PlaybackSessionPlayer(this)
             val session = MediaLibrarySession.Builder(this, player, PlaybackLibraryCallback(this))
+                .setBitmapLoader(SafeSessionBitmapLoader(this))
                 .setSessionActivity(openAppPendingIntent())
                 .build()
             sessionPlayer = player
@@ -406,7 +417,15 @@ class MusicPlaybackService : MediaLibraryService() {
                 publishWaveWidget(musicPlayer.state.value, force = true)
             }
         }
-        carLyricsOn = carPrefs.getBoolean(KEY_CAR_LYRICS, false)
+        scope.launch {
+            val savedCarLyrics = withContext(Dispatchers.IO) {
+                carPrefs.getBoolean(KEY_CAR_LYRICS, false)
+            }
+            if (!carLyricsToggled && carLyricsOn != savedCarLyrics) {
+                carLyricsOn = savedCarLyrics
+                if (isCarMode()) publishSystemState(musicPlayer.state.value)
+            }
+        }
         scope.launch {
             // The state filter above drops position and quality ticks; the car's lyric line and badge need them.
             while (true) {
@@ -497,8 +516,11 @@ class MusicPlaybackService : MediaLibraryService() {
         }
     }
 
-    internal fun promoteForPlayback(): Boolean {
-        if (isPlaybackForeground) return true
+    internal fun promoteForPlayback(forceForeground: Boolean = false): Boolean {
+        if (isPlaybackForeground && !forceForeground) return true
+        // Channel creation is one-time and fast; ensuring it here prevents BadNotification
+        // if startForeground runs before or after a channel reset.
+        createNotificationChannel()
         // Browse-only Android Auto connections stay notification-free. A
         // started playback request promotes the already-bound service here.
         val notification = buildNotification(musicPlayer.state.value, artworkBitmap)
@@ -535,7 +557,9 @@ class MusicPlaybackService : MediaLibraryService() {
             }
         }.isSuccess
         isPlaybackForeground = promoted
-        if (!promoted) {
+        if (promoted) {
+            markNotificationOwnerActive(notificationOwnerId)
+        } else {
             android.util.Log.w("MusicPlaybackService", "Foreground promotion refused by system")
         }
         return promoted
@@ -543,26 +567,16 @@ class MusicPlaybackService : MediaLibraryService() {
 
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Promote to foreground only when playback is actually active. A
-        // pause/stop/no-op command must not force a media-playback FGS; when an
-        // action such as PLAY starts playback the state collector promotes the
-        // service on the isPlaying edge. If we do promote while active and the
-        // system refuses, bail with START_NOT_STICKY as before.
-        val state = musicPlayer.state.value
+        // Any startForegroundService() call (including Media3 MediaSessionService self-starts,
+        // widget/notification actions, voice search, or media buttons — even when Media3
+        // internally called stopForeground behind isPlaybackForeground) requires startForeground()
+        // within Android's 5s window. Force promotion on start commands; ACTION_STOP demotes below.
         val fromWaveWidget = intent?.getBooleanExtra(
             WaveWidgetActionReceiver.EXTRA_WAVE_WIDGET,
             false,
         ) == true
-        // Voice search (Google Assistant / Gemini "play X on LastWave") and
-        // media buttons arrive through startForegroundService while nothing
-        // plays yet. Not promoting them crashed the app ~5s later with
-        // ForegroundServiceDidNotStartInTimeException; if nothing ends up
-        // playing, demoteIfIdle() drops the notification again.
-        val startsPlayback = intent?.action == MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH ||
-            intent?.action == Intent.ACTION_MEDIA_BUTTON
-        if (state.isPlaying || state.isBuffering || intent?.action == null || startsPlayback || state.current != null || fromWaveWidget) {
-            if (!promoteForPlayback()) return START_NOT_STICKY
-        }
+        val promoted = promoteForPlayback(forceForeground = true)
+        if (!promoted && intent?.action == null) return START_NOT_STICKY
         when (intent?.action) {
             Intent.ACTION_MEDIA_BUTTON -> {
                 if (fromWaveWidget) handleWaveWidgetMediaButton(intent)
@@ -571,13 +585,34 @@ class MusicPlaybackService : MediaLibraryService() {
             MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH -> playAndroidAutoSearch(
                 intent.getStringExtra(android.app.SearchManager.QUERY).orEmpty(), intent.extras,
             )
-            ACTION_PREVIOUS -> musicPlayer.previous()
-            ACTION_TOGGLE -> musicPlayer.togglePlayPause()
-            ACTION_NEXT -> musicPlayer.next()
-            ACTION_LIKE -> toggleNotificationLike()
-            ACTION_SHUFFLE -> musicPlayer.toggleShuffle()
-            ACTION_REPEAT, ACTION_TOGGLE_REPEAT -> musicPlayer.cycleRepeatMode()
-            ACTION_STOP -> musicPlayer.stopAndClear()
+            ACTION_PREVIOUS -> {
+                musicPlayer.previous()
+                demoteIfIdle()
+            }
+            ACTION_TOGGLE -> {
+                musicPlayer.togglePlayPause()
+                demoteIfIdle()
+            }
+            ACTION_NEXT -> {
+                musicPlayer.next()
+                demoteIfIdle()
+            }
+            ACTION_LIKE -> {
+                toggleNotificationLike()
+                demoteIfIdle()
+            }
+            ACTION_SHUFFLE -> {
+                musicPlayer.toggleShuffle()
+                demoteIfIdle()
+            }
+            ACTION_REPEAT, ACTION_TOGGLE_REPEAT -> {
+                musicPlayer.cycleRepeatMode()
+                demoteIfIdle()
+            }
+            ACTION_STOP -> {
+                musicPlayer.stopAndClear()
+                demoteIfIdle()
+            }
             else -> super.onStartCommand(intent, flags, startId)
         }
         return START_NOT_STICKY
@@ -615,6 +650,7 @@ class MusicPlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        isServiceDestroyed = true
         carConnection.type.removeObserver(carConnectionObserver)
         // Safety net: if the service is torn down while the singleton player is
         // still producing audio (an OEM stop, a system-initiated service stop
@@ -644,7 +680,7 @@ class MusicPlaybackService : MediaLibraryService() {
             else @Suppress("DEPRECATION") stopForeground(true)
             isPlaybackForeground = false
         }
-        getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        cancelNotificationOrdered()
         val releasedToken = platformSessionToken
         runCatching { mediaLibrarySession?.release() }
         mediaLibrarySession = null
@@ -685,5 +721,82 @@ class MusicPlaybackService : MediaLibraryService() {
         const val ACTION_REPEAT = "com.lastwave.app.playback.REPEAT"
         const val ACTION_TOGGLE_REPEAT = "com.lastwave.app.playback.TOGGLE_REPEAT"
         const val ACTION_STOP = "com.lastwave.app.playback.STOP"
+    }
+}
+
+/**
+ * Wraps [DataSourceBitmapLoader] so every bitmap handed to Media3's session/legacy
+ * broadcast callbacks is unshared and verified non-recycled, preventing
+ * `cannot use a recycled source in createBitmap` crashes on repeated metadata updates.
+ */
+@OptIn(UnstableApi::class)
+private class SafeSessionBitmapLoader(context: Context) : BitmapLoader {
+    private val delegate = DataSourceBitmapLoader(context.applicationContext)
+    private val lock = Any()
+    private var lastData: ByteArray? = null
+    private var lastUri: android.net.Uri? = null
+    private var lastMaster: Bitmap? = null
+
+    override fun supportsMimeType(mimeType: String): Boolean = delegate.supportsMimeType(mimeType)
+
+    override fun decodeBitmap(data: ByteArray): ListenableFuture<Bitmap> {
+        synchronized(lock) {
+            if (lastData != null && java.util.Arrays.equals(lastData, data)) {
+                lastMaster?.let(::copyUnrecycled)?.let { return Futures.immediateFuture(it) }
+            }
+        }
+        return Futures.transform(
+            delegate.decodeBitmap(data),
+            com.google.common.base.Function<Bitmap?, Bitmap> { decoded ->
+                cacheAndDetach(decoded) { master ->
+                    lastData = data
+                    lastUri = null
+                    lastMaster = master
+                }
+            },
+            DIRECT_EXECUTOR,
+        )
+    }
+
+    override fun loadBitmap(uri: android.net.Uri): ListenableFuture<Bitmap> {
+        synchronized(lock) {
+            if (lastUri == uri) {
+                lastMaster?.let(::copyUnrecycled)?.let { return Futures.immediateFuture(it) }
+            }
+        }
+        return Futures.transform(
+            delegate.loadBitmap(uri),
+            com.google.common.base.Function<Bitmap?, Bitmap> { decoded ->
+                cacheAndDetach(decoded) { master ->
+                    lastData = null
+                    lastUri = uri
+                    lastMaster = master
+                }
+            },
+            DIRECT_EXECUTOR,
+        )
+    }
+
+    private fun cacheAndDetach(decoded: Bitmap?, storeMaster: (Bitmap) -> Unit): Bitmap {
+        if (decoded == null || decoded.isRecycled || decoded.width <= 0 || decoded.height <= 0) {
+            throw IllegalStateException("Decoded session bitmap was recycled")
+        }
+        val isolatedCopy = copyUnrecycled(decoded) ?: return decoded
+        synchronized(lock) { storeMaster(decoded) }
+        return isolatedCopy
+    }
+
+    private fun copyUnrecycled(source: Bitmap): Bitmap? {
+        if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
+        val config = source.config?.takeUnless {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && it == Bitmap.Config.HARDWARE
+        } ?: Bitmap.Config.ARGB_8888
+        return runCatching {
+            if (!source.isRecycled) source.copy(config, false) else null
+        }.getOrNull()
+    }
+
+    private companion object {
+        val DIRECT_EXECUTOR = java.util.concurrent.Executor { runnable -> runnable.run() }
     }
 }

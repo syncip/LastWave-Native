@@ -1510,7 +1510,7 @@ internal suspend fun InnerTubeMusicApi.preWarmPlaybackImpl() {
         runCatching { BotGuardTokenGenerator.preWarm(visitor) }
     }
 
-private const val BOTGUARD_PREWARM_DELAY_MS = 4_000L
+private const val BOTGUARD_PREWARM_DELAY_MS = 6_000L
 
 /** Attempt-log text YouTube's bot check leaves (NewPipe's SignInConfirmNotBotException, the player's reason). */
 private val BOT_CHECK_MARKERS = listOf("NotBot", "not a bot")
