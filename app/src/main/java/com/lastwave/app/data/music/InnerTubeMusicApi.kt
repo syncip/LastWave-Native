@@ -420,7 +420,16 @@ class InnerTubeMusicApi @Inject constructor(
         // deleted playlist, or blocked request) — keep the null contract so
         // callers fall back to cached data / error UI instead of an empty list.
         if (songs.isEmpty()) {
-            android.util.Log.w(PLAYLIST_LOG_TAG, "playlist-no-tracks browseId=$browseId")
+            // Shape of the page that yielded nothing: tells a signed-out answer
+            // (loggedIn=false) from a layout the parser no longer reads (items>0).
+            val items = mutableListOf<JsonObject>().also { collectObjects(root, "musicResponsiveListItemRenderer", it) }
+            val loggedIn = root.toString().contains("\"key\":\"logged_in\",\"value\":\"1\"")
+            android.util.Log.w(
+                PLAYLIST_LOG_TAG,
+                "playlist-no-tracks browseId=$browseId auth=$authenticatedAs next=$isNextResponse loggedIn=$loggedIn " +
+                    "items=${items.size} suggestions=${items.count(::isSuggestionItem)} containers=${initialContainers.size} " +
+                    "contents=${(root as? JsonObject)?.obj("contents")?.keys}",
+            )
             return@withContext null
         }
         // Diagnostic: the same song arriving under two videoIds renders as

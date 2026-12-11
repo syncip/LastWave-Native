@@ -5301,61 +5301,39 @@ class MusicPlayer @Inject constructor(
             return emptyList()
         }
         radioUsedSeeds.add(seedVideoId)
-        if (recommendationRepository.usesExternalSeeds()) {
-            android.util.Log.i("MusicPlayer", "Re-seeding external recommendations from queue track: $seedVideoId")
-            val seeded = recommendationRepository.relatedFor(
-                seedVideoId = seedVideoId,
-                title = candidateTrack.title,
-                artist = candidateTrack.artist,
-                limit = 30,
-                durationSeconds = candidateTrack.durationMs?.let { (it / 1000L).toInt() },
-            )
-            return PureRadioQueue.filterStrictYtmRadioBatch(
+        suspend fun batch(tracks: List<YouTubeMusicTrack>, recent: Set<String> = recentHistoryKeys) =
+            PureRadioQueue.filterStrictYtmRadioBatch(
                 excludedSongKeys = discoverRepository.recommendationExclusionKeys(),
-                incomingTracks = seeded.map { it.toPlayableTrack() },
+                incomingTracks = tracks.map { it.toPlayableTrack() },
                 existingVideoIds = knownVideoIds,
                 existingKeys = knownKeys,
                 existingSongKeys = knownSongKeys,
-                recentVideoIds = recentHistoryKeys,
-                recentKeys = recentHistoryKeys,
+                recentVideoIds = recent,
+                recentKeys = recent,
                 seedVideoId = seedVideoId,
                 seedSongKey = PureRadioQueue.normalizedSongKey(candidateTrack.title, candidateTrack.artist),
             )
-        }
-        android.util.Log.i("MusicPlayer", "Re-seeding YTM radio with RDAMVM of queue track: $seedVideoId")
-        val reseedResult = retryRadioRequest { innerTube.fetchRadio(seedVideoId) }
-        return if (reseedResult != null && reseedResult.tracks.isNotEmpty()) {
+        suspend fun youtubeRadio(): List<PlayableTrack> {
+            android.util.Log.i("MusicPlayer", "Re-seeding YTM radio with RDAMVM of queue track: $seedVideoId")
+            val reseedResult = retryRadioRequest { innerTube.fetchRadio(seedVideoId) }
+            if (reseedResult == null || reseedResult.tracks.isEmpty()) {
+                android.util.Log.d("MusicPlayer", "Re-seeding with RDAMVM returned no tracks")
+                return emptyList()
+            }
             currentRadioContinuationToken = reseedResult.continuationToken
             currentRadioAutomixPlaylistId = reseedResult.automixPlaylistId
-            val filtered = PureRadioQueue.filterStrictYtmRadioBatch(
-                excludedSongKeys = discoverRepository.recommendationExclusionKeys(),
-                incomingTracks = reseedResult.tracks.map { it.toPlayableTrack() },
-                existingVideoIds = knownVideoIds,
-                existingKeys = knownKeys,
-                existingSongKeys = knownSongKeys,
-                recentVideoIds = recentHistoryKeys,
-                recentKeys = recentHistoryKeys,
-                seedVideoId = seedVideoId,
-                seedSongKey = PureRadioQueue.normalizedSongKey(candidateTrack.title, candidateTrack.artist),
-            )
-            if (filtered.isEmpty()) {
-                PureRadioQueue.filterStrictYtmRadioBatch(
-                    excludedSongKeys = discoverRepository.recommendationExclusionKeys(),
-                    incomingTracks = reseedResult.tracks.map { it.toPlayableTrack() },
-                    existingVideoIds = knownVideoIds,
-                    existingKeys = knownKeys,
-                    existingSongKeys = knownSongKeys,
-                    recentVideoIds = emptySet(),
-                    recentKeys = emptySet(),
-                    seedVideoId = seedVideoId,
-                    seedSongKey = PureRadioQueue.normalizedSongKey(candidateTrack.title, candidateTrack.artist),
-                )
-            } else {
-                filtered
-            }
+            return batch(reseedResult.tracks).ifEmpty { batch(reseedResult.tracks, recent = emptySet()) }
+        }
+        val durationSeconds = candidateTrack.durationMs?.let { (it / 1000L).toInt() }
+        // Same lead/backup order as startRadioQueue.
+        return if (recommendationRepository.usesExternalSeeds()) {
+            android.util.Log.i("MusicPlayer", "Re-seeding external recommendations from queue track: $seedVideoId")
+            batch(recommendationRepository.relatedFor(seedVideoId, candidateTrack.title, candidateTrack.artist, limit = 30, durationSeconds = durationSeconds))
+                .ifEmpty { youtubeRadio() }
         } else {
-            android.util.Log.d("MusicPlayer", "Re-seeding with RDAMVM returned no tracks; stopping extending quietly")
-            emptyList()
+            youtubeRadio().ifEmpty {
+                batch(recommendationRepository.tidalBackupFor(candidateTrack.title, candidateTrack.artist, limit = 30, durationSeconds = durationSeconds))
+            }
         }
     }
 
@@ -5394,83 +5372,44 @@ class MusicPlayer @Inject constructor(
                     val existingSongKeys = existingTracks.mapTo(mutableSetOf()) { PureRadioQueue.normalizedSongKey(it.title, it.artist) }
                     val recentHistoryKeys = playHistory.takeLast(50).toSet()
 
-                    val toAdd: List<PlayableTrack> = if (seedVideoId != null && recommendationRepository.usesExternalSeeds()) {
-                        val seeded = recommendationRepository.relatedFor(
-                            seedVideoId = seedVideoId,
-                            title = seed.title,
-                            artist = seed.artist,
-                            limit = 30,
-                            durationSeconds = seed.durationMs?.let { (it / 1000L).toInt() },
-                        )
-                        if (expectedGeneration != playRequestGeneration.get() || !radioQueueActive) return@withLock
+                    suspend fun batch(tracks: List<YouTubeMusicTrack>?, seedId: String = seedVideoId.orEmpty()) =
                         PureRadioQueue.filterStrictYtmRadioBatch(
                             excludedSongKeys = discoverRepository.recommendationExclusionKeys(),
-                            incomingTracks = seeded.map { it.toPlayableTrack() },
+                            incomingTracks = tracks.orEmpty().map { it.toPlayableTrack() },
                             existingVideoIds = existingVideoIds,
                             existingKeys = existingKeys,
                             existingSongKeys = existingSongKeys,
                             recentVideoIds = recentHistoryKeys,
                             recentKeys = recentHistoryKeys,
-                            seedVideoId = seedVideoId,
+                            seedVideoId = seedId,
                             seedSongKey = PureRadioQueue.normalizedSongKey(seed.title, seed.artist),
                         )
-                    } else if (seedVideoId != null) {
-                        val radioResult = retryRadioRequest { innerTube.fetchRadio(seedVideoId) }
-                        if (expectedGeneration != playRequestGeneration.get() || !radioQueueActive) return@withLock
 
-                        if (radioResult != null && radioResult.tracks.isNotEmpty()) {
-                            currentRadioContinuationToken = radioResult.continuationToken
-                            currentRadioAutomixPlaylistId = radioResult.automixPlaylistId
-                            PureRadioQueue.filterStrictYtmRadioBatch(
-                                excludedSongKeys = discoverRepository.recommendationExclusionKeys(),
-                                incomingTracks = radioResult.tracks.map { it.toPlayableTrack() },
-                                existingVideoIds = existingVideoIds,
-                                existingKeys = existingKeys,
-                                existingSongKeys = existingSongKeys,
-                                recentVideoIds = recentHistoryKeys,
-                                recentKeys = recentHistoryKeys,
-                                seedVideoId = seedVideoId,
-                                seedSongKey = PureRadioQueue.normalizedSongKey(seed.title, seed.artist),
-                            )
-                        } else if (radioResult != null && !radioResult.automixPlaylistId.isNullOrBlank()) {
-                            val automixId = radioResult.automixPlaylistId.orEmpty()
-                            val automixResult = retryRadioRequest { innerTube.fetchRadioByPlaylistId(automixId) }
-                            if (expectedGeneration != playRequestGeneration.get() || !radioQueueActive) return@withLock
-
-                            if (automixResult != null && automixResult.tracks.isNotEmpty()) {
-                                currentRadioContinuationToken = automixResult.continuationToken
-                                currentRadioAutomixPlaylistId = automixResult.automixPlaylistId
-                                PureRadioQueue.filterStrictYtmRadioBatch(
-                                    excludedSongKeys = discoverRepository.recommendationExclusionKeys(),
-                                    incomingTracks = automixResult.tracks.map { it.toPlayableTrack() },
-                                    existingVideoIds = existingVideoIds,
-                                    existingKeys = existingKeys,
-                                    existingSongKeys = existingSongKeys,
-                                    recentVideoIds = recentHistoryKeys,
-                                    recentKeys = recentHistoryKeys,
-                                    seedVideoId = seedVideoId,
-                                    seedSongKey = PureRadioQueue.normalizedSongKey(seed.title, seed.artist),
-                                )
-                            } else {
-                                emptyList()
-                            }
+                    val toAdd: List<PlayableTrack> = if (seedVideoId != null) {
+                        val durationSeconds = seed.durationMs?.let { (it / 1000L).toInt() }
+                        suspend fun youtubeRadio(): List<PlayableTrack> {
+                            val radioResult = retryRadioRequest { innerTube.fetchRadio(seedVideoId) } ?: return emptyList()
+                            val result = if (radioResult.tracks.isEmpty() && !radioResult.automixPlaylistId.isNullOrBlank()) {
+                                retryRadioRequest { innerTube.fetchRadioByPlaylistId(radioResult.automixPlaylistId.orEmpty()) }
+                            } else radioResult
+                            if (result == null || result.tracks.isEmpty()) return emptyList()
+                            currentRadioContinuationToken = result.continuationToken
+                            currentRadioAutomixPlaylistId = result.automixPlaylistId
+                            return batch(result.tracks)
+                        }
+                        // The chosen recommender leads and the other backs it up, so a seed
+                        // one of them doesn't know (a compilation, an unmatched artist)
+                        // never ends the radio after the first song.
+                        if (recommendationRepository.usesExternalSeeds()) {
+                            batch(recommendationRepository.relatedFor(seedVideoId, seed.title, seed.artist, limit = 30, durationSeconds = durationSeconds))
+                                .ifEmpty { youtubeRadio() }
                         } else {
-                            emptyList()
+                            youtubeRadio().ifEmpty {
+                                batch(recommendationRepository.tidalBackupFor(seed.title, seed.artist, limit = 30, durationSeconds = durationSeconds))
+                            }
                         }
                     } else if (seed.artist.isNotBlank()) {
-                        val artistTracks = retryRadioRequest { innerTube.searchSongs(seed.artist, limit = 25) }
-                        if (expectedGeneration != playRequestGeneration.get() || !radioQueueActive) return@withLock
-                        PureRadioQueue.filterStrictYtmRadioBatch(
-                            excludedSongKeys = discoverRepository.recommendationExclusionKeys(),
-                            incomingTracks = (artistTracks ?: emptyList()).map { it.toPlayableTrack() },
-                            existingVideoIds = existingVideoIds,
-                            existingKeys = existingKeys,
-                            existingSongKeys = existingSongKeys,
-                            recentVideoIds = recentHistoryKeys,
-                            recentKeys = recentHistoryKeys,
-                            seedVideoId = "",
-                            seedSongKey = PureRadioQueue.normalizedSongKey(seed.title, seed.artist),
-                        )
+                        batch(retryRadioRequest { innerTube.searchSongs(seed.artist, limit = 25) }, seedId = "")
                     } else {
                         emptyList()
                     }
