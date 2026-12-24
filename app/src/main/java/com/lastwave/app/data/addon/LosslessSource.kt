@@ -11,6 +11,8 @@ interface LosslessSource {
         quality: String,
         atmos: Boolean = false,
         warmTarget: String? = null,
+        /** Skip cached answers: an earlier one led to a stream that failed. */
+        fresh: Boolean = false,
     ): Result<List<AddonTrack>>
 
     suspend fun stream(
@@ -18,6 +20,7 @@ interface LosslessSource {
         quality: String,
         atmos: Boolean = false,
         isDownload: Boolean = false,
+        fresh: Boolean = false,
     ): Result<AddonStream>
 
     /** Optional server-side warm-up; true only when the backend accepted it. */

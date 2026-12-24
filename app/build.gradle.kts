@@ -188,6 +188,8 @@ abstract class PrepareNativeBridgeTask : DefaultTask() {
     }
 }
 
+val androidTv = providers.gradleProperty("androidTv").orNull.toBoolean()
+
 android {
     namespace = "com.lastwave.app"
     compileSdk = 37
@@ -246,18 +248,19 @@ android {
     defaultConfig {
         applicationId = if (vivoOrigin) "com.tencent.qqmusic" else "com.lastwave.app"
         buildConfigField("boolean", "VIVO_ORIGIN", vivoOrigin.toString())
+        buildConfigField("boolean", "ANDROID_TV", androidTv.toString())
         // Sentry project per app: the TV build reports to its own project. SENTRY_DSN overrides.
         val sentryDsn = System.getenv("SENTRY_DSN")?.takeIf { it.isNotBlank() }
-            ?: if (providers.gradleProperty("androidTv").orNull.toBoolean()) {
+            ?: if (androidTv) {
                 "https://03cf18e273155a1f625a06645baff5dd@o4512566880501760.ingest.de.sentry.io/4512572920037456"
             } else {
                 "https://a963185e8e3e4de25d31bff6dc10b1c9@o4512566880501760.ingest.de.sentry.io/4512572919709776"
             }
         buildConfigField("String", "SENTRY_DSN", "\"$sentryDsn\"")
-        minSdk = (project.findProperty("minSdk") as? String)?.toIntOrNull() ?: 29
+        minSdk = (project.findProperty("minSdk") as? String)?.toIntOrNull() ?: if (androidTv) 28 else 29
         targetSdk = 35
-        versionCode = 42
-        versionName = "5.4.1"
+        versionCode = 43
+        versionName = "5.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         (project.findProperty("targetAbis") as? String)?.let { prop ->
@@ -436,7 +439,7 @@ android {
     }
 
     // Keep the phone variants and their source graph unchanged unless TV is requested.
-    if (providers.gradleProperty("androidTv").orNull.toBoolean()) {
+    if (androidTv) {
         sourceSets {
             getByName("main") {
                 java.srcDir("src/tv/java")
@@ -531,7 +534,6 @@ dependencies {
     // Native in-app audio playback, background service, system media
     // controls, Bluetooth/headset controls and a MediaController-backed UI.
     implementation("androidx.media3:media3-exoplayer:1.9.0")
-    implementation("androidx.media3:media3-session:1.9.0")
     // CarConnection: is the phone projecting to Android Auto (recent versions no longer set car UI mode).
     implementation("androidx.car.app:app:1.7.0")
     implementation("androidx.media3:media3-datasource-okhttp:1.9.0")
@@ -607,7 +609,7 @@ tasks.withType<Test> {
     maxHeapSize = "2048m"
     if (System.getenv("CI") != null) {
         javaLauncher.set(project.extensions.getByType<org.gradle.jvm.toolchain.JavaToolchainService>().launcherFor {
-            languageVersion.set(org.gradle.jvm.toolchain.JavaLanguageVersion.of(17))
+            languageVersion.set(org.gradle.jvm.toolchain.JavaLanguageVersion.of(System.getenv("TEST_JAVA_VERSION") ?: "17"))
         })
     }
 }
@@ -638,12 +640,12 @@ tasks.matching {
 sentry {
     val sentryToken = System.getenv("SENTRY_AUTH_TOKEN")?.takeIf { it.isNotBlank() }
     org.set("clash-projects")
-    projectName.set(if (providers.gradleProperty("androidTv").orNull.toBoolean()) "lastwave-tv" else "lastwave-android")
+    projectName.set(if (androidTv) "lastwave-tv" else "lastwave-android")
     authToken.set(sentryToken)
     autoUploadProguardMapping.set(sentryToken != null)
     includeSourceContext.set(sentryToken != null)
     uploadNativeSymbols.set(sentryToken != null)
-    if (providers.gradleProperty("androidTv").orNull.toBoolean()) {
+    if (androidTv) {
         additionalSourceDirsForSourceContext.set(setOf("src/tv/java"))
     }
     autoInstallation { enabled.set(false) }

@@ -26,13 +26,14 @@ class TidalSource @Inject constructor(
         quality: String,
         atmos: Boolean,
         warmTarget: String?,
+        fresh: Boolean,
     ): Result<List<AddonTrack>> = runCatchingIo {
         val q = query.trim()
         if (q.isBlank()) return@runCatchingIo emptyList<AddonTrack>()
         // The player warms the next songs' searches ahead of time; serving the
         // real resolve from here saves a full round trip at the song change.
         synchronized(searchCache) { searchCache[q] }
-            ?.takeIf { System.currentTimeMillis() - it.first < SEARCH_CACHE_MS }
+            ?.takeIf { !fresh && System.currentTimeMillis() - it.first < SEARCH_CACHE_MS }
             ?.let { return@runCatchingIo it.second }
         val items = account.get("search/tracks", mapOf("query" to q, "limit" to "25")).optJSONArray("items")
             ?: JSONArray()
@@ -59,6 +60,7 @@ class TidalSource @Inject constructor(
         quality: String,
         atmos: Boolean,
         isDownload: Boolean,
+        fresh: Boolean,
     ): Result<AddonStream> = runCatchingIo {
         // The PKCE client gets stereo only; Dolby Atmos needs another client
         // id, so let the resolver's waterfall fall through to stereo tiers.
